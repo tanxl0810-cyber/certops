@@ -15,6 +15,8 @@ CertOps 通过固定 HTTP 适配器更新 aTrust 的 WEB 应用证书对象。�
 
 只允许更新非内置 WEB 证书；设备证书、内置 RSA/国密证书不在支持范围内。新证书必须覆盖远端原证书的全部 SAN，避免更新共享对象后遗漏其他应用域名。
 
+设备的证书引用接口只返回应用名称和接入类型。CertOps 会完整分页读取应用资源清单，解析主证书、别名和备用证书引用，补齐真实应用 ID，并核对两份清单的数量和成员。缺少应用只读权限、分页不完整或引用不一致时，停止生成可执行预览。确认还会绑定相关应用的修改时间，防止确认后配置已变化。
+
 管理地址若只能从内网访问，可将管理域名通过内部 DNS 或 Docker Compose 的 `extra_hosts` 映射到管理端内网 IP；Web 和 Worker 均须能访问。保留证书所覆盖的 HTTPS 域名进行 SNI 和主机名校验，不能因改走内网而关闭证书校验。
 
 ## 执行与核验
@@ -29,6 +31,7 @@ CertOps 通过固定 HTTP 适配器更新 aTrust 的 WEB 应用证书对象。�
 | WEB 证书列表 | `GET /api/v1/cert/queryAll` |
 | 公钥证书读取 | `GET /api/v1/cert/view?id=…` |
 | 应用引用范围 | `POST /api/v1/cert/queryCertUsage`，`idList` 数组 |
+| 补齐应用对象与证书引用 | `GET /api/v1/resource/queryAllResource`，完整分页读取 |
 | 原位换证 | `POST /api/v1/cert/update`，multipart |
 
 multipart 使用 `id`、`name`、`description`、`password`、`filename`、`certLengthCheck=true` 及 `file`。CertOps 在内存中将已保存的 PEM 证书链与私钥转换为随机密码加密的 PKCS#12；不落地临时私钥或 P12，不记录请求体。密码认证完成后注销本次独立会话；本人授权的已有会话不注销。

@@ -76,7 +76,11 @@ class HttpAdapterTests(unittest.TestCase):
                     data = {'data': ['Certificate:\n' + pem]}
                 elif path == '/api/v1/cert/queryCertUsage':
                     self.assertEqual(json.loads(request.content), {'idList': ['web-cert-1']})
-                    data = {'data': [{'name': 'UAT certificate', 'resourceList': [{'id': 'app-1', 'name': 'UAT portal'}]}]}
+                    data = {'data': [{'id': 'web-cert-1', 'name': 'UAT certificate', 'count': 1,
+                                     'resourceList': [{'accessModel': 'WEB', 'name': 'UAT portal'}]}]}
+                elif path == '/api/v1/resource/queryAllResource':
+                    data = {'count': 1, 'data': [{'id': 'app-1', 'name': 'UAT portal', 'accessModel': 'WEB',
+                                                  'trustedCertId': 'web-cert-1', 'webConf': '{}'}]}
                 elif path == '/passport/v1/user/logout':
                     data = {}
                 else:
@@ -85,7 +89,7 @@ class HttpAdapterTests(unittest.TestCase):
         with atrust.ATrust(SECRET, transport=httpx.MockTransport(handler)).session() as api:
             current = api.snapshot(CONFIG)
         self.assertEqual(current['current']['fingerprint'], snapshot(pem)['current']['fingerprint'])
-        self.assertEqual(current['applications'], snapshot(pem)['applications'])
+        self.assertEqual([{k: app[k] for k in ('id', 'name')} for app in current['applications']], snapshot(pem)['applications'])
         self.assertNotIn('/api/v1/cert/update', paths)
         self.assertEqual(paths[-1], '/passport/v1/user/logout')
 
@@ -171,6 +175,41 @@ class HttpAdapterTests(unittest.TestCase):
             redacted = clean_error(text)
             self.assertNotIn('fixture-secret', redacted)
             self.assertNotIn('other-secret', redacted)
+
+    def test_application_pagination_resolves_aliases_and_tracks_configuration_revision(self):
+        main = {'id': 'app-main', 'name': 'Main', 'accessModel': 'WEB', 'trustedCertId': 'web-cert-1', 'updatedAt': 'before'}
+        alias = {'id': 'app-alias', 'name': 'Alias', 'accessModel': 'WEB',
+                 'webConf': json.dumps({'aliasWithCertList': [{'trustedCertId': 'web-cert-1'}]})}
+        unrelated = [{'id': 'other-' + str(i), 'name': 'Other', 'accessModel': 'L3VPN'} for i in range(99)]
+        pages = []
+        def handler(request):
+            page = int(request.url.params['pageIndex']); pages.append(page)
+            return httpx.Response(200, json={'code': 0, 'data': {'count': 101,
+                'data': [main, *unrelated] if page == 1 else [alias]}})
+        usage = [{'id': 'web-cert-1', 'count': 2, 'resourceList': [
+            {'name': 'Main', 'accessModel': 'WEB'}, {'name': 'Alias', 'accessModel': 'WEB'}]}]
+        api = atrust.ATrust(SECRET)
+        with httpx.Client(base_url=SECRET['base_url'], transport=httpx.MockTransport(handler)) as client:
+            api.client = client
+            apps, before = api.applications('web-cert-1', usage)
+            self.assertEqual(pages, [1, 2])
+            self.assertEqual([a['id'] for a in apps], ['app-alias', 'app-main'])
+            self.assertIn('webConf.aliasWithCertList[0].trustedCertId', apps[0]['certificate_references'])
+            main['updatedAt'] = 'after'
+            _, after = api.applications('web-cert-1', usage)
+            self.assertNotEqual(before, after)
+
+    def test_permission_filtered_or_duplicate_resource_pages_cannot_approve_scope(self):
+        resource = {'id': 'app-1', 'name': 'Visible', 'accessModel': 'WEB', 'trustedCertId': 'web-cert-1'}
+        api = atrust.ATrust(SECRET)
+        usage = [{'id': 'web-cert-1', 'count': 2, 'resourceList': [
+            {'name': 'Visible', 'accessModel': 'WEB'}, {'name': 'Hidden', 'accessModel': 'WEB'}]}]
+        for count, error in [(1, '不一致'), (2, '重复')]:
+            with httpx.Client(base_url=SECRET['base_url'], transport=httpx.MockTransport(lambda request:
+                    httpx.Response(200, json={'code': 0, 'data': {'count': count, 'data': [resource]}}))) as client:
+                api.client = client
+                with self.assertRaisesRegex(SafeError, error):
+                    api.applications('web-cert-1', usage)
 
 
 class ManualDeploymentTests(base.BaseTest):

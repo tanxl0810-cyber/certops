@@ -10,6 +10,7 @@ import json
 import re
 import secrets
 import ssl
+from collections import Counter
 from contextlib import contextmanager
 from http.cookies import CookieError, SimpleCookie
 from urllib.parse import urlsplit
@@ -30,7 +31,8 @@ PARAMS = {'clientType': 'SDPBrowserClient', 'platform': 'Linux', 'lang': 'zh-CN'
 ENDPOINTS = {'/passport/v1/public/authConfig', '/passport/v1/auth/psw',
              '/passport/v1/user/logout', '/api/v1/admin/getConfig',
              '/api/v1/cert/queryAll', '/api/v1/cert/view',
-             '/api/v1/cert/queryCertUsage', '/api/v1/cert/update'}
+             '/api/v1/cert/queryCertUsage', '/api/v1/cert/update',
+             '/api/v1/resource/queryAllResource'}
 
 
 def origin(value):
@@ -228,20 +230,82 @@ class ATrust:
         usage_rows = usage.get('data') if isinstance(usage, dict) else None
         if not isinstance(usage_rows, list):
             raise SafeError('aTrust 应用引用结构变化，请重新核验接口')
-        applications = []
-        for item in usage_rows:
-            if not isinstance(item, dict) or not isinstance(item.get('resourceList'), list):
-                raise SafeError('aTrust 应用引用范围无法确认，已停止')
-            for app in item['resourceList']:
-                if not isinstance(app, dict) or not app.get('id') or not app.get('name'):
-                    raise SafeError('aTrust 应用引用缺少 ID 或名称，已停止')
-                applications.append({'id': str(app['id']), 'name': str(app['name'])[:300]})
+        applications, bindings_digest = self.applications(identity, usage_rows)
         current = {k: (v.isoformat() if hasattr(v, 'isoformat') else v) for k, v in metadata.items()}
-        applications.sort(key=lambda a: (a['id'], a['name']))
         return {'id': identity, 'name': row['name'], 'description': row['description'],
                 'current': current, 'applications': applications,
                 'version': self.version.splitlines()[0],
-                'state_digest': digest({'row': row, 'detail': text, 'usage': usage})}
+                'state_digest': digest({'row': row, 'detail': text, 'bindings': bindings_digest})}
+
+    def applications(self, identity, usage_rows):
+        # queryCertUsage returns names and accessModel, without application IDs.
+        # Reconcile it against the complete resource list, including aliases in
+        # webConf; never invent IDs or accept a truncated permission-filtered list.
+        expected = []
+        for item in usage_rows:
+            if (not isinstance(item, dict) or item.get('id') != identity
+                    or not isinstance(item.get('resourceList'), list)
+                    or item.get('count') != len(item['resourceList'])):
+                raise SafeError('aTrust 应用引用范围无法确认，已停止')
+            for app in item['resourceList']:
+                if (not isinstance(app, dict) or not isinstance(app.get('name'), str) or not app['name']
+                        or not isinstance(app.get('accessModel'), str) or not app['accessModel']):
+                    raise SafeError('aTrust 应用引用缺少名称或接入类型，已停止')
+                expected.append((app['name'], app['accessModel']))
+        applications, revisions, seen = [], [], set()
+        total = None
+        for page in range(1, 51):
+            payload = self.request('GET', '/api/v1/resource/queryAllResource',
+                                   params={'pageIndex': page, 'pageSize': 100})
+            rows = payload.get('data') if isinstance(payload, dict) else None
+            count = payload.get('count') if isinstance(payload, dict) else None
+            if (not isinstance(rows, list) or not isinstance(count, int) or count < 0
+                    or total is not None and count != total):
+                raise SafeError('aTrust 应用清单结构或数量变化，请重新预览')
+            total = count
+            for resource in rows:
+                if (not isinstance(resource, dict) or not isinstance(resource.get('id'), str)
+                        or not resource['id'] or resource['id'] in seen):
+                    raise SafeError('aTrust 应用清单分页不完整或重复，已停止')
+                seen.add(resource['id'])
+                web_conf = resource.get('webConf') or {}
+                if isinstance(web_conf, str):
+                    try:
+                        web_conf = json.loads(web_conf)
+                    except ValueError:
+                        raise SafeError('aTrust 应用证书引用配置无法解析，已停止') from None
+                refs = []
+                def references(value, path):
+                    if isinstance(value, dict):
+                        for key, field in value.items():
+                            child = path + '.' + key
+                            if key in ('trustedCertId', 'backupCertId', 'sm2signCertId', 'sm2encCertId') and field == identity:
+                                refs.append(child)
+                            elif isinstance(field, (list, dict)):
+                                references(field, child)
+                    elif isinstance(value, list):
+                        for index, field in enumerate(value):
+                            references(field, f'{path}[{index}]')
+                references({k: resource[k] for k in ('trustedCertId', 'backupCertId', 'sm2signCertId', 'sm2encCertId', 'addressList') if k in resource}, 'resource')
+                references(web_conf, 'webConf')
+                if refs:
+                    if (not isinstance(resource.get('name'), str) or not resource['name']
+                            or not isinstance(resource.get('accessModel'), str) or not resource['accessModel']):
+                        raise SafeError('aTrust 关联应用缺少名称或接入类型，已停止')
+                    applications.append({'id': resource['id'], 'name': resource['name'],
+                                         'access_model': resource['accessModel'], 'certificate_references': sorted(refs)})
+                    revisions.append({'id': resource['id'], 'updated_at': resource.get('updatedAt')})
+            if len(seen) == total:
+                break
+            if not rows or len(seen) > total:
+                raise SafeError('aTrust 应用清单分页未完整读取，已停止')
+        else:
+            raise SafeError('aTrust 应用清单超过支持的完整读取范围，已停止')
+        if Counter(expected) != Counter((app['name'], app['access_model']) for app in applications):
+            raise SafeError('aTrust 证书引用与应用清单不一致，请核对应用读取权限或刷新后重试')
+        applications.sort(key=lambda app: app['id'])
+        revisions.sort(key=lambda app: app['id'])
+        return applications, digest({'applications': applications, 'revisions': revisions})
 
     def update(self, snapshot, version, key_pem):
         chain = x509.load_pem_x509_certificates(version.cert_pem.encode())
