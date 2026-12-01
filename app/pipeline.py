@@ -241,7 +241,8 @@ def run_job(db, job, target):
             raise SafeError('云效流程配置已变化，请核对脚本后重新配置主机接入')
         execution.dispatch_at, execution.state = now(), 'dispatching'
         db.commit()
-        variables = {'CERTOPS_JOB_ID': job.id, 'CERTOPS_ATTEMPT_ID': execution.attempt_id}
+        variables = {'CERTOPS_JOB_ID': job.id, 'CERTOPS_ATTEMPT_ID': execution.attempt_id,
+                     'CERTOPS_MACHINE_ID': execution.snapshot['machine_id']}
         try:
             run_id = api.start(pipeline_id, variables)
         except SubmissionUnknown:

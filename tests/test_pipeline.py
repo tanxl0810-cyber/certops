@@ -76,6 +76,21 @@ class PipelineTests(base.BaseTest):
         self.assertNotIn('PRIVATE KEY', self.client.get('/api/jobs').text)
         self.assertNotIn(self.token, self.client.get('/api/targets').text)
 
+    def test_dispatch_routes_by_pinned_machine_without_exposing_runner_token(self):
+        with patch('app.pipeline.Yunxiao.start', return_value='31') as start, \
+                patch('app.pipeline.Yunxiao.run', return_value={'status':'RUNNING'}):
+            with Session() as db:
+                with self.assertRaises(pipeline.PipelineWait):
+                    pipeline.run_job(db, db.get(Job,self.job_id), db.get(Target,self.target_id))
+        variables=start.call_args.args[1]
+        self.assertEqual(variables,{'CERTOPS_JOB_ID':self.job_id,
+            'CERTOPS_ATTEMPT_ID':self.body['attempt_id'],'CERTOPS_MACHINE_ID':'physical-host'})
+        self.assertNotIn(self.token,json.dumps(variables))
+        # Sharing a pipeline does not authorize another machine to claim this job.
+        response=self.machine_post('claim',{'machine_id':'another-host'})
+        self.assertEqual(response.status_code,409,response.text)
+        self.assertEqual(self.machine_post('claim').status_code,200)
+
     def test_download_is_pinned_and_rebinding_revokes_it(self):
         self.dispatch()
         self.assertEqual(self.machine_post('claim').status_code, 200)

@@ -261,7 +261,7 @@ onUnmounted(()=>{clearInterval(timer);clearTimeout(toastTimer)});
    </template>
    <template v-else-if="page==='trash'"><div class="info-bar">删除仅移除本控制台的可用记录，可恢复；历史记录和加密密钥仍保留。不会删除云端证书、吊销云端 AccessKey 或修改服务器文件。</div><section class="panel"><div v-if="!trash.length" class="empty compact"><h3>回收站为空</h3><p>删除的证书和访问凭据会显示在这里。</p></div><div v-else class="table-wrap"><table><thead><tr><th>名称</th><th>类型</th><th>删除时间</th><th>操作者</th><th>操作</th></tr></thead><tbody><tr v-for="r in trash" :key="r.kind+r.resource_id"><td><strong>{{r.name}}</strong><small class="mono">{{short(r.resource_id)}}</small></td><td>{{r.kind==='certificate'?'证书':'访问凭据'}}</td><td>{{date(r.deleted_at)}}</td><td>{{r.deleted_by}}</td><td><button @click="restoreResource(r)" :disabled="busy">恢复</button></td></tr></tbody></table></div></section></template>
    <template v-else-if="page==='audit'"><section class="panel"><div v-if="!audit.length" class="empty compact">暂无审计记录</div><div v-else class="table-wrap"><table><thead><tr><th>时间</th><th>操作者</th><th>操作</th><th>资源</th><th>详情</th></tr></thead><tbody><tr v-for="a in audit" :key="a.id"><td>{{date(a.created_at)}}</td><td>{{a.actor}}</td><td>{{a.action}}</td><td class="mono">{{short(a.resource_id)}}</td><td><code>{{JSON.stringify(a.details)}}</code></td></tr></tbody></table></div></section></template>
-   <footer class="page-footer">域名证书控制台 <span>•</span> v1.6.0 <span>•</span> 实际有效期以目标 TLS 检查为准</footer></div>
+   <footer class="page-footer">域名证书控制台 <span>•</span> v1.6.1 <span>•</span> 实际有效期以目标 TLS 检查为准</footer></div>
   </main>
  </div>
  <div v-if="toast" class="toast" role="status">✓ {{toast}}</div>

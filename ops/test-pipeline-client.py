@@ -1,5 +1,6 @@
 """Exercise the one-shot client in temporary directories; never runs the real Nginx."""
 import importlib.util
+import json
 import os
 import pathlib
 import shutil
@@ -75,6 +76,30 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 'INVALID_BUNDLE')
         self.assertFalse(pathlib.Path(self.config['certificate_path']).is_symlink())
         self.assertEqual(pathlib.Path(self.config['certificate_path']).read_text(), self.old['cert_pem'])
+
+    @unittest.skipUnless(getattr(os,'geteuid',lambda:-1)()==0,'Root is required for root-owned profile checks')
+    def test_other_machine_skips_before_lock_network_or_certificate_changes(self):
+        path=self.root/'pipeline.json'
+        path.write_text(json.dumps({**self.config,'machine_id':'nginx-a'}))
+        path.chmod(0o600)
+        argv=['client','--config',str(path),'--job-id',str(uuid.uuid4()),
+              '--attempt-id',str(uuid.uuid4()),'--machine-id','nginx-b']
+        with patch.object(sys,'argv',argv), \
+                patch.object(client,'managed_store',side_effect=AssertionError('must skip before filesystem writes')), \
+                patch.object(client,'Client',side_effect=AssertionError('must skip before network access')):
+            self.assertEqual(client.main(),0)
+        self.assertEqual(pathlib.Path(self.config['certificate_path']).read_text(),self.old['cert_pem'])
+
+    @unittest.skipUnless(getattr(os,'geteuid',lambda:-1)()==0,'Root is required for root-owned profile checks')
+    def test_machine_filter_does_not_bypass_profile_permissions(self):
+        path=self.root/'pipeline.json'
+        path.write_text(json.dumps({**self.config,'machine_id':'nginx-a'}))
+        path.chmod(0o644)
+        argv=['client','--config',str(path),'--job-id',str(uuid.uuid4()),
+              '--attempt-id',str(uuid.uuid4()),'--machine-id','nginx-b']
+        with patch.object(sys,'argv',argv), \
+                patch.object(client,'Client',side_effect=AssertionError('must not access network')):
+            self.assertEqual(client.main(),1)
 
     def test_nginx_failure_restores_and_verifies_the_original_pair(self):
         with self.command_stub(fail_first_test=True), patch.object(client, 'tls_observation', return_value=(self.old['cert_pem'], self.old['fingerprint'])):

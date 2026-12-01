@@ -258,6 +258,7 @@ def main():
     parser.add_argument('--config', default='/etc/certops/pipeline.json')
     parser.add_argument('--job-id', default=os.getenv('CERTOPS_JOB_ID'))
     parser.add_argument('--attempt-id', default=os.getenv('CERTOPS_ATTEMPT_ID'))
+    parser.add_argument('--machine-id', default=os.getenv('CERTOPS_MACHINE_ID'))
     args = parser.parse_args()
     if not args.job_id or not args.attempt_id:
         print('CertOps: missing task identifiers; no files changed', file=sys.stderr)
@@ -270,6 +271,9 @@ def main():
         if info.st_uid != 0 or stat.S_IMODE(info.st_mode) & 0o077 or path.is_symlink():
             raise LocalFailure('LOCAL_CONFIG_INVALID')
         config = json.loads(path.read_text())
+        if args.machine_id and config['machine_id'] != args.machine_id:
+            print('CertOps: skipped; task belongs to another machine')
+            return 0
         store = managed_store(config)
         import fcntl
         with (store / 'deployment.lock').open('a') as lock:

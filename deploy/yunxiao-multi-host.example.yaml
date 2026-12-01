@@ -1,0 +1,32 @@
+variables:
+  - key: CERTOPS_JOB_ID
+    type: String
+    value: ''
+  - key: CERTOPS_ATTEMPT_ID
+    type: String
+    value: ''
+  - key: CERTOPS_MACHINE_ID
+    type: String
+    value: ''
+stages:
+  certificate_deployment:
+    name: Certificate deployment
+    jobs:
+      nginx_certificate:
+        name: Update and verify selected Nginx host
+        component: VMDeploy
+        driven: auto
+        with:
+          downloadArtifact: false
+          useEncode: false
+          pauseStrategy: noPause
+          machineGroup: YOUR_HOST_GROUP_ID
+          executeUser: root
+          batchNumber: 1
+          run: |-
+            set -eu
+            test -n "${CERTOPS_JOB_ID:-}"
+            test -n "${CERTOPS_ATTEMPT_ID:-}"
+            test -n "${CERTOPS_MACHINE_ID:-}"
+            /usr/bin/python3 /usr/local/libexec/certops-pipeline.py --job-id "${CERTOPS_JOB_ID}" --attempt-id "${CERTOPS_ATTEMPT_ID}" --machine-id "${CERTOPS_MACHINE_ID}"
+        plugins: []
