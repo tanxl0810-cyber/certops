@@ -39,6 +39,8 @@ def unseal(value):
 
 def clean_error(error):
     value = str(error)
+    value = re.sub(r'''(?im)(\b(?:cookie|set-cookie|session[_-]cookie|x[_-]csrf[_-]token)["']?\s*[:=]\s*)[^\r\n]+''',
+                   lambda match: match[1] + '[已隐藏]', value)
     value = re.sub(r'-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]+-----|$)',
                    '[密钥已隐藏]', value, flags=re.S)
     value = re.sub(r'(https://open\.feishu\.cn/open-apis/bot/v2/hook/)[^\s"\']+', r'\1[已隐藏]', value)

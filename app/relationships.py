@@ -10,6 +10,7 @@ from .catalog import TARGETS
 from .certificates import covers, validate_target_deploy, version_public
 from .security import SafeError, clean_error, seal, unseal
 from . import lifecycle
+from . import atrust
 
 
 def fingerprint(value):
@@ -48,9 +49,11 @@ def destination(target, credentials):
     resource = {'dcdn': target.domain, 'fc': target.domain, 'oss': config.get('bucket'),
         'ga': config.get('accelerator_id') or config.get('listener_id'),
         'clb': config.get('load_balancer_id'), 'waf': config.get('instance_id'),
-        'waf_cloud': config.get('resource_instance_id'), 'monitor': target.domain}.get(kind)
+        'waf_cloud': config.get('resource_instance_id'), 'monitor': target.domain,
+        'atrust': config.get('remote_cert_id')}.get(kind)
     machine = config.get('machine_id') if kind == 'yunxiao' else summary.get('host') if kind == 'nginx' else ''
     operation = ('更新证书文件、检查配置并重载 Nginx' if kind in ('nginx', 'yunxiao') else
+                 '人工确认后原位更新 WEB 应用证书，所有引用应用同时切换' if kind == 'atrust' else
                  '更新 WAF 接入入口的证书' if kind == 'waf_cloud' else
                  '仅检查 HTTPS，不部署证书' if kind == 'monitor' else '更新云产品证书配置')
     return {'product': TARGETS.get(kind, {}).get('label', kind), 'resource_id': resource or machine or target.domain,
@@ -60,6 +63,8 @@ def destination(target, credentials):
         'listener_id': config.get('listener_id') or config.get('cloud_resource_id') or config.get('domain_extension_id') or '',
         'pipeline_id': config.get('pipeline_id', ''), 'certificate_path': config.get('certificate_path', ''),
         'private_key_path': config.get('private_key_path', ''), 'operation': operation,
+        'manager_url': summary.get('base_url', '') if kind == 'atrust' else '',
+        'remote_cert_name': config.get('remote_cert_name', ''),
         'cloud_scope': config.get('cloud_domain') or target.domain,
         'required_domains': config.get('required_domains') or [target.domain], 'region': target.region}
 
@@ -133,7 +138,7 @@ def graph(db):
                 is_bound = target.certificate_id == certificate.id
                 reason = deployment_reason(db, certificate, target, latest, target.id in exclusions) if is_bound else ''
                 manual = is_bound and target.enabled and target.id not in exclusions and target.kind != 'monitor'
-                automatic = bool(is_bound and target.enabled and target.id not in exclusions and target.kind != 'monitor'
+                automatic = bool(is_bound and target.enabled and target.id not in exclusions and target.kind not in ('monitor', 'atrust')
                                  and certificate.enabled and certificate.auto_deploy and target.auto_deploy)
                 rows[target.id] = {'id': target.id, 'target_id': target.id, 'name': target.name,
                     'kind': target.kind, 'domain': target.domain, 'destination': destination(target, credentials),
@@ -153,7 +158,8 @@ def graph(db):
                 row = target_row(target)
                 row['evidence'].append('tls')
                 row['tls'] = {'checked_at': target.checked_at, 'version_id': matched.id,
-                              'is_latest': matched.id == certificate.latest_version_id, 'ok': target.observed.get('ok')}
+                              'is_latest': matched.id == certificate.latest_version_id, 'ok': target.observed.get('ok'),
+                              'source': target.observed.get('verification_source', 'tls')}
         for source in source_rows:
             matched = by_hash.get(source['fingerprint'])
             if not matched:
@@ -208,18 +214,32 @@ def credential_signature(db, identity, visited=None):
 def preview(db, certificate, targets, version, purpose, subject):
     credentials = {c.id: c for c in db.scalars(select(Credential))}
     excluded = {e.target_id for e in db.scalars(select(TargetExclusion))}
-    included, skipped, manifest = [], [], []
+    included, skipped, manifest, approvals = [], [], [], {}
     for target in sorted(targets, key=lambda t: t.id):
         eligible = target.enabled and target.id not in excluded and target.kind != 'monitor'
         reason = deployment_reason(db, certificate, target, version, target.id in excluded)
         row = {'id': target.id, 'name': target.name, 'kind': target.kind, 'domain': target.domain,
                'destination': destination(target, credentials), 'reason': reason}
+        snapshot = None
+        if target.kind == 'atrust' and eligible and version and not reason:
+            try:
+                credential = credentials.get(target.credential_id)
+                if not credential or credential.kind != 'atrust':
+                    raise SafeError('缺少 aTrust 管理凭据')
+                snapshot = atrust.read_snapshot(unseal(credential.encrypted), target.config)
+                atrust.require_scope(snapshot, version)
+                row['atrust'] = {k: v for k, v in snapshot.items() if k != 'state_digest'}
+                approvals[target.id] = atrust.approval(target, version, credential, snapshot,
+                    expires=int((now() + timedelta(minutes=10)).timestamp()))
+            except SafeError as exc:
+                row['reason'] = clean_error(exc)
         (included if eligible else skipped).append(row)
         manifest.append({'id': target.id, 'name': target.name, 'kind': target.kind, 'domain': target.domain, 'region': target.region,
             'config': target.config, 'certificate_id': target.certificate_id, 'enabled': target.enabled,
             'excluded': target.id in excluded, 'auto_deploy': target.auto_deploy,
             'previous_version_id': target.previous_version_id if purpose == 'target_rollback' else None,
-            'credential': credential_signature(db, target.credential_id)})
+            'credential': credential_signature(db, target.credential_id),
+            'atrust_state': snapshot['state_digest'] if snapshot else None})
     state = {'purpose': purpose, 'subject': subject, 'certificate_id': certificate.id,
         'certificate_name': certificate.name, 'certificate_domains': certificate.domains,
         'latest_version_id': certificate.latest_version_id,
@@ -235,13 +255,14 @@ def preview(db, certificate, targets, version, purpose, subject):
     return {'certificate': {'id': certificate.id, 'name': certificate.name, 'domains': certificate.domains},
         'version': version_public(version), 'targets': included, 'skipped': skipped,
         'can_submit': bool(included and not blockers), 'blockers': blockers, 'preview_token': token,
-        'target_count': len(included), 'purpose': purpose, 'subject': subject, '_digest': digest}
+        'target_count': len(included), 'purpose': purpose, 'subject': subject, '_digest': digest,
+        '_atrust_approvals': approvals}
 
 
 def update_preview(db, certificate):
     targets = list(db.scalars(select(Target).where(Target.certificate_id == certificate.id)))
     plan = preview(db, certificate, targets, None, 'certificate_update', certificate.id)
-    automatic = {t.id for t in targets if t.auto_deploy}
+    automatic = {t.id for t in targets if t.auto_deploy and t.kind != 'atrust'}
     plan['automatic_targets'] = ([{**t, 'reason': ''} for t in plan['targets'] if t['id'] in automatic]
                                  if certificate.enabled and certificate.auto_deploy else [])
     plan['automatic_count'] = len(plan['automatic_targets'])

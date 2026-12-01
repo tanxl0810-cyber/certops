@@ -17,7 +17,7 @@ function select(id) { filter.value = 'all'; emit('select', id); }
 function configure(row) { emit('configure', { target_id: row.target_id, certificate_id: row.binding === 'unbound' ? selected.value.id : null }); }
 function evidence(row) {
  const values = [];
- if (row.tls) values.push(`TLS 已核实${row.tls.is_latest ? '最新版本' : '历史版本'}`);
+ if (row.tls) values.push(`${row.tls.source==='atrust_api'?'aTrust API':'TLS'} 已核实${row.tls.is_latest ? '最新版本' : '历史版本'}`);
  if (row.cloud.length) values.push(`云端使用${row.cloud.every(c => c.is_latest) ? '最新版本' : '含历史版本'}`);
  return values.length ? values.join(' · ') : '尚未核实使用此证书';
 }
@@ -60,7 +60,7 @@ function evidence(row) {
      <tr v-for="r in bindings" :key="r.id"><td><strong>{{ r.name }}</strong><small>{{ r.domain }}</small><small v-if="r.destination.cloud_scope !== r.domain">云端范围：{{ r.destination.cloud_scope }}</small></td>
       <td><ServiceDestination :destination="r.destination" /></td>
       <td><span :class="['badge',r.automatic_on_new_version?'good':r.manual_included?'warn':'']">{{ r.automatic_on_new_version?'新版本自动更新':r.manual_included?'仅手动部署':'本次不更新' }}</span><small v-if="r.manual_reason" class="warning">{{ r.manual_reason }}</small><small v-else>部署前会校验最新版本、域名和私钥</small></td>
-      <td><span>{{ evidence(r) }}</span><small v-if="r.status.actual_certificate_name && !r.tls">实际证书：{{ r.status.actual_certificate_name }}</small><small v-if="r.tls">TLS 核实：{{ date(r.tls.checked_at) }}</small><small v-if="r.cloud.length">云端同步：{{ date(r.cloud[0].synced_at) }}</small></td>
+      <td><span>{{ evidence(r) }}</span><small v-if="r.status.actual_certificate_name && !r.tls">实际证书：{{ r.status.actual_certificate_name }}</small><small v-if="r.tls">{{r.tls.source==='atrust_api'?'aTrust API':'TLS'}} 核实：{{ date(r.tls.checked_at) }}</small><small v-if="r.cloud.length">云端同步：{{ date(r.cloud[0].synced_at) }}</small></td>
       <td><button :disabled="busy || r.excluded" @click="configure(r)">配置绑定</button></td></tr>
     </tbody></table></div>
    </section>
@@ -71,7 +71,7 @@ function evidence(row) {
      <tr v-for="r in unbound" :key="r.id"><td><strong>{{ r.name }}</strong><small>{{ r.domain }}</small><small v-if="r.destination.cloud_scope !== r.domain">云端范围：{{ r.destination.cloud_scope }}</small></td>
       <td><ServiceDestination :destination="r.destination" /></td>
       <td><span class="badge">{{ r.excluded?'已排除':r.binding==='other'?'已绑定其他证书':r.binding==='missing'?'尚未建立目标':'未绑定' }}</span><small v-if="r.bound_certificate_name">后续更新使用：{{ r.bound_certificate_name }}</small><small v-if="r.configuration_required">待填写具体域名 / 探测配置</small></td>
-      <td><span>{{ evidence(r) }}</span><small v-if="r.tls">TLS 核实：{{ date(r.tls.checked_at) }}</small><small v-if="r.cloud.length">云端同步：{{ date(r.cloud[0].synced_at) }}</small></td>
+      <td><span>{{ evidence(r) }}</span><small v-if="r.tls">{{r.tls.source==='atrust_api'?'aTrust API':'TLS'}} 核实：{{ date(r.tls.checked_at) }}</small><small v-if="r.cloud.length">云端同步：{{ date(r.cloud[0].synced_at) }}</small></td>
       <td><button :disabled="busy || !r.target_id || r.excluded" @click="configure(r)">{{ r.binding==='unbound'?'绑定此证书':'查看目标配置' }}</button><small v-if="r.binding==='unbound'">核对配置并保存后生效</small></td></tr>
     </tbody></table></div>
    </section>

@@ -33,6 +33,7 @@ from . import pipeline
 from . import lifecycle
 from . import exclusions
 from . import relationships
+from . import atrust
 
 
 class OAuthAccessFilter(logging.Filter):
@@ -58,7 +59,7 @@ async def lifespan(app):
     yield
 
 
-app = FastAPI(title='域名证书控制台', version='1.6.1', docs_url=None, redoc_url=None,
+app = FastAPI(title='域名证书控制台', version='1.7.0', docs_url=None, redoc_url=None,
               openapi_url=None, lifespan=lifespan)
 Db = Annotated[object, Depends(get_db)]
 app.include_router(pipeline.router)
@@ -94,7 +95,7 @@ class LoginInput(Input):
 @app.get('/healthz')
 def health(db: Db):
     db.execute(text('SELECT 1'))
-    return {'status': 'ok', 'service': 'certops', 'version': '1.6.1'}
+    return {'status': 'ok', 'service': 'certops', 'version': '1.7.0'}
 
 
 @app.get('/api/auth/options')
@@ -265,7 +266,7 @@ def dashboard(request: Request, db: Db):
 
 class CredentialInput(Input):
     name: str = Field(min_length=1, max_length=160)
-    kind: Literal['aliyun', 'ssh', 'feishu', 'yunxiao']
+    kind: Literal['aliyun', 'ssh', 'feishu', 'yunxiao', 'atrust']
     secrets: dict = Field(default_factory=dict)
 
 
@@ -274,6 +275,10 @@ def credential_public(row):
 
 
 def credential_summary(kind, data):
+    if kind == 'atrust':
+        return {'base_url': atrust.origin(data['base_url']), 'username': data.get('username', ''),
+                'auth_mode': data.get('auth_mode', 'password'), 'authentication': '已加密保存',
+                'custom_ca': bool(data.get('manager_ca_pem'))}
     if kind == 'aliyun':
         ak = data.get('access_key_id', '')
         return {'access_key_id': ak[:4] + '…' + ak[-4:] if len(ak) > 8 else '已保存', 'account_id': data.get('account_id', '')}
@@ -301,7 +306,7 @@ def save_credential(db, data, row=None):
         raise SafeError('凭据内容超过大小限制')
     required = {'aliyun': ['access_key_id', 'access_key_secret'],
                 'ssh': ['host', 'username', 'private_key', 'host_key'], 'feishu': ['webhook'],
-                'yunxiao': ['token', 'organization_id']}[data.kind]
+                'yunxiao': ['token', 'organization_id'], 'atrust': ['base_url']}[data.kind]
     if any(not values.get(k) for k in required):
         raise SafeError('请填写完整的必填凭据字段')
     if data.kind == 'ssh':
@@ -319,6 +324,14 @@ def save_credential(db, data, row=None):
         Yunxiao(values)
         if values.get('test_pipeline_id'):
             Yunxiao.identifier(values['test_pipeline_id'])
+    if data.kind == 'atrust':
+        atrust.validate_secret(values)
+        values['base_url'] = atrust.origin(values['base_url'])
+        if values.get('auth_mode') == 'session':
+            values.pop('password', None)
+            values.pop('username', None)
+        else:
+            values.pop('session_cookie', None)
     if row:
         if row.kind != data.kind:
             raise SafeError('已有凭据不能修改类型，请新建凭据')
@@ -368,12 +381,26 @@ def test_credential(identity: str, request: Request, db: Db):
             raise SafeError('请填写测试读取的流水线 ID')
         Yunxiao(secret).pipeline(secret['test_pipeline_id'])
         message = '云效流水线读取成功；测试不会触发流水线'
+    elif row.kind == 'atrust':
+        with atrust.ATrust(secret).session() as api:
+            count = len(api.certificates())
+        message = f'aTrust 2.5.16 认证及证书读取成功，共 {count} 个非内置 WEB 应用证书；未执行换证'
     else:
         send_feishu(secret, '证书控制台测试通知', '飞书通知连接测试成功。')
         message = '飞书返回成功'
     audit(db, user.username, 'credential_test', row.id, kind=row.kind)
     db.commit()
     return {'ok': True, 'message': message}
+
+
+@app.get('/api/atrust/{identity}/certificates')
+def atrust_inventory(identity: str, request: Request, db: Db):
+    admin(request, db)
+    row = get_or_404(db, Credential, identity)
+    if row.kind != 'atrust':
+        raise SafeError('请选择 aTrust 管理凭据')
+    with atrust.ATrust(unseal(row.encrypted)).session() as api:
+        return {'certificates': api.certificates(), 'version': api.version.splitlines()[0]}
 
 
 class FingerprintInput(Input):
@@ -557,11 +584,15 @@ def deploy_certificate(identity: str, request: Request, db: Db, data: DeployConf
     lifecycle.lock(db)
     row = get_or_404(db, Certificate, identity)
     plan = certificate_plan(db, row)
+    if any(t['kind'] == 'atrust' for t in plan['targets']) and not (data and data.preview_token):
+        raise SafeError('aTrust 换证必须先查看影响范围并人工确认部署')
     if data and data.preview_token:
         relationships.confirm_preview(data.preview_token, plan)
     if not plan['can_submit']:
         raise SafeError('；'.join(plan['blockers']))
-    jobs = [enqueue(db, 'deploy', row.id, t['id'], plan['version']['id']).id for t in plan['targets']]
+    jobs = [enqueue(db, 'deploy', row.id, t['id'], plan['version']['id'],
+                    args={'atrust_approval': plan['_atrust_approvals'][t['id']]}
+                    if t['kind'] == 'atrust' else {}).id for t in plan['targets']]
     audit(db, user.username, 'deploy_all_requested', row.id, job_ids=jobs,
           version_id=plan['version']['id'], target_ids=[t['id'] for t in plan['targets']],
           preview_confirmed=bool(data and data.preview_token))
@@ -602,6 +633,12 @@ def save_target(db, data, row=None):
             raise SafeError('请选择该产品需要的凭据类型')
     if any(not data.config.get(key) for key in definition['required']):
         raise SafeError('请填写完整的产品部署配置')
+    if data.kind == 'atrust':
+        atrust.identifier(data.config.get('remote_cert_id'))
+        if data.auto_deploy:
+            raise SafeError('aTrust 首期仅支持人工确认部署，不能开启自动部署')
+        if len(str(data.config.get('remote_cert_name', ''))) > 128:
+            raise SafeError('aTrust 证书对象名称过长')
     if data.kind in ('nginx', 'yunxiao'):
         check_path(data.config['certificate_path'])
         check_path(data.config['private_key_path'])
@@ -756,8 +793,14 @@ def target_action(identity: str, action: str, request: Request, db: Db, data: De
     elif action in ('deploy', 'rollback'):
         if target.kind == 'monitor':
             raise SafeError('监控目标不能部署')
+        plan = None
+        if target.kind == 'atrust' and not (data and data.preview_token):
+            raise SafeError('aTrust 换证必须先查看影响范围并人工确认部署')
         if data and data.preview_token:
-            relationships.confirm_preview(data.preview_token, target_plan(db, target, action))
+            plan = target_plan(db, target, action)
+            relationships.confirm_preview(data.preview_token, plan)
+            if not plan['can_submit']:
+                raise SafeError('；'.join(plan['blockers']))
         cert = get_or_404(db, Certificate, target.certificate_id) if target.certificate_id else None
         version_id = target.previous_version_id if action == 'rollback' else (cert.latest_version_id if cert else None)
         version = db.get(Version, version_id) if version_id else None
@@ -767,7 +810,10 @@ def target_action(identity: str, action: str, request: Request, db: Db, data: De
                 raise SafeError('此目标还有未结束的任务，请等待完成后再回退')
             get_or_404(db, Certificate, version.certificate_id)
             target.certificate_id = version.certificate_id
-        job = enqueue(db, 'deploy', target.certificate_id, target.id, version.id, args={'rollback': action == 'rollback'})
+        job_args = {'rollback': action == 'rollback'}
+        if target.kind == 'atrust':
+            job_args['atrust_approval'] = plan['_atrust_approvals'][target.id]
+        job = enqueue(db, 'deploy', target.certificate_id, target.id, version.id, args=job_args)
         if action == 'rollback':
             target.auto_deploy = False
     else:

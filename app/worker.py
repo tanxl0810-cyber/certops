@@ -14,6 +14,7 @@ from . import sshdeploy
 from . import pipeline
 from . import lifecycle
 from . import exclusions
+from . import atrust
 
 log = logging.getLogger('certops.worker')
 ACTIVE = ('queued', 'running', 'waiting')
@@ -61,6 +62,8 @@ def auto_deploy(db, certificate, version):
         return
     for target in db.scalars(select(Target).where(Target.certificate_id == certificate.id,
                                                 Target.enabled == True, Target.auto_deploy == True, exclusions.managed())):
+        if target.kind == 'atrust':
+            continue
         if not automatic_deploy_blocked(db, target.id):
             enqueue(db, 'deploy', certificate.id, target.id, version.id, args={'automatic': True})
 
@@ -85,8 +88,15 @@ def run_probe(db, target):
         raise SafeError('此目标已排除，已停止巡检')
     previous = target.observed or {}
     try:
-        observed = probe(target.domain, target.config.get('probe_address') or target.domain,
-                         target.config.get('probe_port') or 443, ca_pem=target.config.get('ca_pem'))
+        if target.kind == 'atrust':
+            snapshot = atrust.read_snapshot(credential_secret(db, target.credential_id, 'atrust'), target.config)
+            observed = {**snapshot['current'], 'ok': utc(datetime.fromisoformat(snapshot['current']['not_before'])) <= now()
+                        < utc(datetime.fromisoformat(snapshot['current']['not_after'])),
+                        'verification_source': 'atrust_api', 'remote_cert_id': snapshot['id'],
+                        'applications': snapshot['applications']}
+        else:
+            observed = probe(target.domain, target.config.get('probe_address') or target.domain,
+                             target.config.get('probe_port') or 443, ca_pem=target.config.get('ca_pem'))
         observed['observed_at'] = now().isoformat()
         if target.certificate_id:
             certificate = db.get(Certificate, target.certificate_id)
@@ -100,9 +110,48 @@ def run_probe(db, target):
                           '证书检查已恢复', f'域名：{target.domain}\n目标：{target.name}\n实际 TLS 检查已通过。')
     except Exception as exc:
         target.observed = {**previous, 'ok': False, 'error': clean_error(exc), 'probe_failed': True}
+        if target.kind == 'atrust':
+            target.observed = {**target.observed, 'fingerprint': None, 'version_matches': False}
     target.checked_at = now()
     db.commit()
     return target.observed
+
+
+def run_atrust_deploy(db, job, target, version):
+    credential = lifecycle.require(db, Credential, target.credential_id)
+    if credential.kind != 'atrust':
+        raise SafeError('缺少 aTrust 管理凭据')
+    resuming = bool(job.progress.get('submission_started'))
+    snapshot = atrust.approved(job, target, version, credential, allow_expired=resuming)
+    with atrust.ATrust(unseal(credential.encrypted)).session() as api:
+        current = api.snapshot(target.config)
+        matches = current['current']['fingerprint'] == version.fingerprint
+        if not matches:
+            if job.progress.get('submission_started'):
+                raise SafeError('上次 aTrust 提交结果不明且当前公钥证书尚未匹配；已停止重发，请核对后重新人工预览')
+            if current['state_digest'] != snapshot['state_digest']:
+                raise SafeError('aTrust 远端证书或应用引用已变化，请重新预览并人工确认')
+            atrust.require_scope(current, version)
+            prior = db.scalar(select(Version).where(Version.fingerprint == current['current']['fingerprint']))
+            progress(db, job, submission_started=True,
+                     prior_deployed_version_id=prior.id if prior else target.deployed_version_id,
+                     remote_cert_id=current['id'], application_count=len(current['applications']))
+            api.update(current, version, unseal(version.key_encrypted))
+            current = api.snapshot(target.config)
+            matches = current['current']['fingerprint'] == version.fingerprint
+        if not matches:
+            raise SafeError('aTrust 已接受请求，但回读公钥证书指纹尚未匹配；未重复提交，请检查后重试核验')
+        if current['id'] != snapshot['id'] or current['applications'] != snapshot['applications']:
+            raise SafeError('aTrust 换证后应用引用发生变化，请人工核对；未重复提交')
+        target.previous_version_id = job.progress.get('prior_deployed_version_id', target.deployed_version_id)
+        target.deployed_version_id = version.id
+        target.observed = {**current['current'], 'ok': True, 'version_matches': True,
+                           'expected_fingerprint': version.fingerprint, 'verification_source': 'atrust_api',
+                           'remote_cert_id': current['id'], 'applications': current['applications'],
+                           'observed_at': now().isoformat()}
+        target.checked_at = now()
+        progress(db, job, submitted=True, reconciled=resuming,
+                 verification_source='atrust_api', verified_fingerprint=version.fingerprint)
 
 
 def run_deploy(db, job):
@@ -113,6 +162,8 @@ def run_deploy(db, job):
     if target.certificate_id != version.certificate_id:
         raise SafeError('部署绑定已改变，当前任务已停止；请为新绑定创建任务')
     validate_target_deploy(version, target)
+    if target.kind == 'atrust':
+        return run_atrust_deploy(db, job, target, version)
     if job.args.get('automatic') and automatic_deploy_blocked(db, target.id, job.id):
         raise SafeError('此目标有结果不明的云部署，自动部署已暂停；请先人工核对并重试原任务或创建新的手动部署任务。')
     if not job.progress.get('submitted'):
@@ -394,13 +445,13 @@ def process_one(db):
 
 def schedule(db):
     heartbeat = setting(db, 'worker')
-    set_setting(db, 'worker', {'heartbeat': now().isoformat(), 'version': os.getenv('APP_VERSION', '1.6.1')})
+    set_setting(db, 'worker', {'heartbeat': now().isoformat(), 'version': os.getenv('APP_VERSION', '1.7.0')})
     for target in db.scalars(select(Target).where(Target.enabled == True, exclusions.managed())):
         interval = int(target.config.get('check_interval_hours', 24)) if target.kind == 'yunxiao' else 1
         if not target.checked_at or now() - utc(target.checked_at) > timedelta(hours=interval):
             enqueue(db, 'probe', target_id=target.id)
         cert = db.get(Certificate, target.certificate_id) if target.certificate_id else None
-        if target.auto_deploy and cert and cert.enabled and cert.auto_deploy and cert.latest_version_id:
+        if target.kind != 'atrust' and target.auto_deploy and cert and cert.enabled and cert.auto_deploy and cert.latest_version_id:
             version = db.get(Version, cert.latest_version_id)
             if version and version.key_encrypted and target.deployed_version_id != version.id:
                 recent = db.scalar(select(Job).where(Job.target_id == target.id, Job.kind == 'deploy',

@@ -22,6 +22,9 @@ TARGETS = {
              'required': ['pipeline_id', 'machine_id', 'certificate_path', 'private_key_path'],
              'defaults': {'pipeline_id': '', 'machine_id': '', 'certificate_path': '/etc/nginx/ssl/fullchain.pem',
                           'private_key_path': '/etc/nginx/ssl/privkey.pem', 'check_interval_hours': 24}},
+ 'atrust': {'label': 'aTrust / WEB 应用证书（人工确认）', 'credential': 'atrust',
+            'required': ['remote_cert_id', 'remote_cert_name'],
+            'defaults': {'remote_cert_id': '', 'remote_cert_name': ''}, 'manual_only': True},
  'monitor': {'label': 'HTTPS 监控', 'credential': None, 'required': [], 'defaults': {}},
 }
 

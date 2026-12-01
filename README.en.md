@@ -143,3 +143,5 @@ The detailed operational guides are currently in Chinese:
 Business and private security contact: [tanxl0810@gmail.com](mailto:tanxl0810@gmail.com). The maintainer's authorized public WeChat contact card is on the [services page](SERVICES.md).
 
 Use [GitHub Issues](https://github.com/tanxl0810-cyber/certops/issues) for reproducible bugs and feature discussions. Share sanitized environment details and steps; keep credentials, certificate private keys, session cookies, full `.env` files, and production backups out of public reports.
+
+aTrust WEB application certificates (manual confirmation): [setup and verification](docs/atrust.md).

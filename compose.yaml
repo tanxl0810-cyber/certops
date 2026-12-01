@@ -4,7 +4,7 @@ x-app-environment: &app-environment
   DATABASE_URL: postgresql+psycopg://certops:${DATABASE_PASSWORD:?Run python3 ops/init.py first}@db:5432/certops
   ENCRYPTION_KEY: ${ENCRYPTION_KEY:?Run python3 ops/init.py first}
   PUBLIC_URL: ${PUBLIC_URL:-http://127.0.0.1:18090}
-  APP_VERSION: 1.6.1
+  APP_VERSION: 1.7.0
   TZ: ${TZ:-Asia/Shanghai}
 
 x-app-defaults: &app-defaults

@@ -1,0 +1,306 @@
+import copy
+import base64
+import json
+import unittest
+from datetime import timedelta
+from email import policy
+from email.parser import BytesParser
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import httpx
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.serialization import pkcs12
+from fastapi.testclient import TestClient
+from sqlalchemy import func, select
+
+from tests import test_system as base
+from app import atrust
+from app.certificates import add_version, cert_metadata
+from app.db import Certificate, Credential, Job, Session, Target, now
+from app.security import SafeError, clean_error, seal, unseal
+from app.worker import auto_deploy, run_deploy, run_probe, schedule
+
+
+def tearDownModule():
+    base.engine.dispose()
+
+
+SECRET = {'base_url': 'https://access.example.test:4433', 'username': 'automation',
+          'password': 'fixture-password-do-not-log'}
+CONFIG = {'remote_cert_id': 'web-cert-1', 'remote_cert_name': 'UAT certificate'}
+
+
+def snapshot(pem):
+    current = cert_metadata(x509.load_pem_x509_certificate(pem.encode()))
+    return {'id': CONFIG['remote_cert_id'], 'name': CONFIG['remote_cert_name'], 'description': '',
+            'current': {k: v.isoformat() if hasattr(v, 'isoformat') else v for k, v in current.items()},
+            'applications': [{'id': 'app-1', 'name': 'UAT portal'}],
+            'version': atrust.SUPPORTED_VERSION, 'state_digest': atrust.digest(pem)}
+
+
+class HttpAdapterTests(unittest.TestCase):
+    def test_realistic_login_encryption_session_csrf_and_public_certificate_readback(self):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pem, _ = base.bundle()
+        paths = []
+        def handler(request):
+            path = request.url.path
+            paths.append(path)
+            if path == '/api/v1/admin/getConfig':
+                data = {'appversion': atrust.SUPPORTED_VERSION + '\nSDPC build', 'security': {'csrfToken': 'fixture-csrf'}}
+            elif path == '/passport/v1/public/authConfig':
+                self.assertEqual(request.url.params['needTicket'], '1')
+                self.assertEqual(request.headers['x-sdp-rid'], base64.b64encode(b'access.example.test:4433').decode())
+                data = {'firstAuth': ['auth/psw'], 'security': {'csrfToken': 'fixture-csrf'},
+                        'antiReplayRand': 'fixture-nonce', 'pubKeyExp': '65537',
+                        'pubKey': format(key.public_key().public_numbers().n, 'x')}
+                return httpx.Response(200, json={'code': 0, 'data': data},
+                                      headers={'set-cookie': 'sid=fixture-session; Path=/; Secure'})
+            else:
+                self.assertIn('sid=fixture-session', request.headers.get('cookie', ''))
+                self.assertEqual(request.headers['x-csrf-token'], 'fixture-csrf')
+                if path == '/passport/v1/auth/psw':
+                    payload = json.loads(request.content)
+                    self.assertNotIn('graphCheckCode', payload)
+                    self.assertEqual(payload['username'], 'automation@local')
+                    plaintext = key.decrypt(bytes.fromhex(payload['password']), padding.PKCS1v15())
+                    self.assertEqual(plaintext.decode(), SECRET['password'] + '_fixture-nonce')
+                    self.assertNotIn(SECRET['password'].encode(), request.content)
+                    data = {'nextService': ''}
+                elif path == '/api/v1/cert/queryAll':
+                    data = {'count': 1, 'data': [{'id': 'web-cert-1', 'name': 'UAT certificate'}]}
+                elif path == '/api/v1/cert/view':
+                    data = {'data': ['Certificate:\n' + pem]}
+                elif path == '/api/v1/cert/queryCertUsage':
+                    self.assertEqual(json.loads(request.content), {'idList': ['web-cert-1']})
+                    data = {'data': [{'name': 'UAT certificate', 'resourceList': [{'id': 'app-1', 'name': 'UAT portal'}]}]}
+                elif path == '/passport/v1/user/logout':
+                    data = {}
+                else:
+                    self.fail('Unexpected endpoint')
+            return httpx.Response(200, json={'code': 0, 'data': data})
+        with atrust.ATrust(SECRET, transport=httpx.MockTransport(handler)).session() as api:
+            current = api.snapshot(CONFIG)
+        self.assertEqual(current['current']['fingerprint'], snapshot(pem)['current']['fingerprint'])
+        self.assertEqual(current['applications'], snapshot(pem)['applications'])
+        self.assertNotIn('/api/v1/cert/update', paths)
+        self.assertEqual(paths[-1], '/passport/v1/user/logout')
+
+    def test_unsupported_version_never_transmits_credentials(self):
+        paths = []
+        def handler(request):
+            paths.append(request.url.path)
+            return httpx.Response(200, json={'code': 0, 'data': {'appversion': 'aTrust9.0'}})
+        with self.assertRaisesRegex(SafeError, '版本变化'):
+            with atrust.ATrust(SECRET, transport=httpx.MockTransport(handler)).session():
+                self.fail('Unsupported session accepted')
+        self.assertEqual(paths, ['/api/v1/admin/getConfig'])
+
+    def test_https_origin_and_builtin_guards(self):
+        for url in ['http://access.example.test', 'https://u:p@access.example.test',
+                    'https://access.example.test/api', 'https://access.example.test?token=x']:
+            with self.assertRaises(SafeError):
+                atrust.origin(url)
+        for value in ['default', 'sm2sign', 'sm2enc', '../cert', '']:
+            with self.assertRaises(SafeError):
+                atrust.identifier(value)
+
+    def test_update_packages_matching_private_key_and_public_certificate_in_encrypted_p12(self):
+        pem, key = base.bundle()
+        requests = []
+        def handler(request):
+            requests.append(request)
+            self.assertEqual(request.url.path, '/api/v1/cert/update')
+            message = BytesParser(policy=policy.default).parsebytes(
+                b'Content-Type: ' + request.headers['content-type'].encode() + b'\r\n\r\n' + request.content)
+            fields = {part.get_param('name', header='content-disposition'): part.get_payload(decode=True)
+                      for part in message.iter_parts()}
+            self.assertEqual(fields['id'], b'web-cert-1')
+            self.assertEqual(fields['name'], b'UAT certificate')
+            self.assertEqual(fields['certLengthCheck'], b'true')
+            restored_key, restored_cert, _ = pkcs12.load_key_and_certificates(fields['file'], fields['password'])
+            self.assertEqual(cert_metadata(restored_cert)['fingerprint'], snapshot(pem)['current']['fingerprint'])
+            self.assertEqual(restored_key.public_key().public_numbers(), restored_cert.public_key().public_numbers())
+            self.assertNotIn(key.encode(), request.content)
+            return httpx.Response(200, json={'code': 0, 'data': {}})
+        api = atrust.ATrust(SECRET)
+        with httpx.Client(base_url=SECRET['base_url'], transport=httpx.MockTransport(handler)) as client:
+            api.client = client
+            api.update(snapshot(pem), SimpleNamespace(cert_pem=pem), key)
+        self.assertEqual(len(requests), 1)
+
+    def test_error_does_not_reflect_sensitive_response_body(self):
+        api = atrust.ATrust(SECRET)
+        with httpx.Client(base_url=SECRET['base_url'], transport=httpx.MockTransport(lambda request:
+                httpx.Response(200, json={'code': 99, 'msg': SECRET['password'], 'data': {'private_key': 'secret'}}))) as client:
+            api.client = client
+            with self.assertRaises(SafeError) as raised:
+                api.request('GET', '/api/v1/cert/queryAll')
+        self.assertNotIn(SECRET['password'], str(raised.exception))
+        self.assertNotIn('private_key', str(raised.exception))
+
+    def test_authorized_session_uses_only_fixed_origin_and_is_never_logged_out(self):
+        calls = []
+        secret = {'base_url': SECRET['base_url'], 'auth_mode': 'session', 'session_cookie': 'Cookie: sid=fixture-session; other=fixture-value'}
+        def handler(request):
+            calls.append(request.url.path)
+            self.assertIn('sid=fixture-session', request.headers['cookie'])
+            if request.url.path == '/api/v1/admin/getConfig':
+                data = {'appversion': atrust.SUPPORTED_VERSION, 'security': {'csrfToken': 'fixture-csrf'}}
+            else:
+                self.assertEqual(request.url.path, '/api/v1/cert/queryAll')
+                self.assertEqual(request.headers['x-csrf-token'], 'fixture-csrf')
+                data = {'count': 0, 'data': []}
+            return httpx.Response(200, json={'code': 0, 'data': data})
+        with atrust.ATrust(secret, transport=httpx.MockTransport(handler)).session() as api:
+            self.assertEqual(api.certificates(), [])
+            with self.assertRaises(SafeError):
+                api.request('GET', 'https://other.example.test/api/v1/cert/queryAll')
+        self.assertEqual(calls, ['/api/v1/admin/getConfig', '/api/v1/cert/queryAll'])
+
+    def test_cookie_validation_and_log_redaction(self):
+        for cookie in ['', 'sid=x\r\nHost: other.example.test', 'invalid cookie', None]:
+            with self.assertRaises(SafeError):
+                atrust.session_cookies(cookie)
+        for text in ['Cookie: sid=fixture-secret; extra=other-secret',
+                     "{'session_cookie':'fixture-secret; extra=other-secret'}",
+                     'x-csrf-token: fixture-secret']:
+            redacted = clean_error(text)
+            self.assertNotIn('fixture-secret', redacted)
+            self.assertNotIn('other-secret', redacted)
+
+
+class ManualDeploymentTests(base.BaseTest):
+    login = base.ApiTests.login
+
+    def setUp(self):
+        super().setUp()
+        self.client = TestClient(base.app, base_url='http://127.0.0.1:18090')
+        self.client.__enter__()
+        self.client.headers['origin'] = 'http://127.0.0.1:18090'
+        self.login()
+        self.old_pem, _ = base.bundle(['*.example.test', 'example.test'])
+        with Session() as db:
+            credential = Credential(name='aTrust', kind='atrust', encrypted=seal(SECRET), summary={'base_url': SECRET['base_url']})
+            certificate = Certificate(name='replacement', auto_deploy=True)
+            db.add_all([credential, certificate]); db.flush()
+            version = add_version(db, certificate, *base.bundle(['*.example.test', 'example.test']))
+            target = Target(name='aTrust WEB UAT', kind='atrust', domain='api.example.test', region='global',
+                            resource_key='atrust:web-cert-1', config=CONFIG, credential_id=credential.id,
+                            certificate_id=certificate.id, enabled=True, auto_deploy=False)
+            db.add(target); db.commit()
+            self.target_id, self.cert_id, self.version_id, self.credential_id = target.id, certificate.id, version.id, credential.id
+        self.current = snapshot(self.old_pem)
+        self.reader = patch('app.atrust.read_snapshot', return_value=self.current)
+        self.reader.start()
+
+    def tearDown(self):
+        self.reader.stop()
+        self.client.__exit__(None, None, None)
+
+    def test_missing_confirmation_and_automatic_flags_never_enqueue(self):
+        for path in [f'/api/targets/{self.target_id}/deploy', f'/api/certificates/{self.cert_id}/deploy']:
+            self.assertEqual(self.client.post(path, json={}).status_code, 400)
+        with Session() as db:
+            target = db.get(Target, self.target_id)
+            target.auto_deploy = True  # Legacy/direct DB flags must not bypass the server policy.
+            auto_deploy(db, db.get(Certificate, self.cert_id), db.get(base.Version, self.version_id))
+            schedule(db)
+            self.assertEqual(db.scalar(select(func.count()).select_from(Job).where(Job.kind == 'deploy')), 0)
+            job = Job(kind='deploy', certificate_id=self.cert_id, target_id=self.target_id,
+                      version_id=self.version_id, args={'automatic': True}, progress={})
+            db.add(job); db.commit()
+            with patch('app.worker.atrust.ATrust') as remote:
+                with self.assertRaisesRegex(SafeError, '人工'):
+                    run_deploy(db, job)
+                remote.assert_not_called()
+
+    def test_session_credential_is_encrypted_and_replaces_unused_password(self):
+        cookie = 'sid=fixture-sensitive-session'
+        result = self.client.patch(f'/api/credentials/{self.credential_id}', json={
+            'name': 'aTrust', 'kind': 'atrust', 'secrets': {'auth_mode': 'session', 'session_cookie': cookie}})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertNotIn(cookie, result.text)
+        self.assertNotIn('fixture-sensitive-session', self.client.get('/api/credentials').text)
+        with Session() as db:
+            row = db.get(Credential, self.credential_id)
+            self.assertNotIn(cookie, row.encrypted)
+            secret = unseal(row.encrypted)
+            self.assertEqual(secret['session_cookie'], cookie)
+            self.assertNotIn('password', secret)
+            self.assertNotIn('username', secret)
+
+    def test_preview_lists_all_applications_and_remote_drift_rejects_confirmation(self):
+        preview = self.client.get(f'/api/targets/{self.target_id}/deploy-preview').json()
+        self.assertTrue(preview['can_submit'])
+        self.assertEqual(preview['targets'][0]['atrust']['applications'], self.current['applications'])
+        self.assertNotIn('_atrust_approvals', preview)
+        self.current['state_digest'] = 'remote-resource-changed'
+        result = self.client.post(f'/api/targets/{self.target_id}/deploy', json={'preview_token': preview['preview_token']})
+        self.assertEqual(result.status_code, 400)
+        with Session() as db:
+            self.assertEqual(db.scalar(select(func.count()).select_from(Job)), 0)
+
+    def test_new_certificate_must_cover_existing_shared_certificate_scope(self):
+        self.current['current']['domains'].append('outside.example.net')
+        preview = self.client.get(f'/api/targets/{self.target_id}/deploy-preview').json()
+        self.assertFalse(preview['can_submit'])
+        self.assertIn('全部域名', preview['blockers'][0])
+
+    def test_failed_read_does_not_present_stale_fingerprint_as_fresh_proof(self):
+        with Session() as db:
+            target = db.get(Target, self.target_id)
+            target.observed = {**self.current['current'], 'ok': True, 'verification_source': 'atrust_api'}
+            with patch('app.atrust.read_snapshot', side_effect=SafeError('network unavailable')):
+                observed = run_probe(db, target)
+            self.assertTrue(observed['probe_failed'])
+            self.assertFalse(observed['version_matches'])
+            self.assertIsNone(observed['fingerprint'])
+
+    def confirmed_job(self, db):
+        preview = self.client.get(f'/api/targets/{self.target_id}/deploy-preview').json()
+        result = self.client.post(f'/api/targets/{self.target_id}/deploy', json={'preview_token': preview['preview_token']})
+        self.assertEqual(result.status_code, 200, result.text)
+        return db.get(Job, result.json()['job_id'])
+
+    def test_expired_approval_and_changed_remote_state_stop_before_upload(self):
+        with Session() as db:
+            job = self.confirmed_job(db)
+            value = unseal(job.args['atrust_approval']); value['expires'] = now().timestamp() - 1
+            job.args = {**job.args, 'atrust_approval': seal(value)}; db.commit()
+            with patch('app.worker.atrust.ATrust') as remote:
+                with self.assertRaisesRegex(SafeError, '过期'):
+                    run_deploy(db, job)
+                remote.assert_not_called()
+            value['expires'] = (now() + timedelta(minutes=2)).timestamp()
+            job.args = {**job.args, 'atrust_approval': seal(value)}; db.commit()
+            with patch('app.worker.atrust.ATrust') as remote:
+                api = remote.return_value.session.return_value.__enter__.return_value
+                changed = copy.deepcopy(self.current); changed['state_digest'] = 'changed'
+                api.snapshot.return_value = changed
+                with self.assertRaisesRegex(SafeError, '远端证书或应用引用已变化'):
+                    run_deploy(db, job)
+                api.update.assert_not_called()
+
+    def test_ambiguous_upload_is_reconciled_without_resubmitting(self):
+        with Session() as db:
+            job = self.confirmed_job(db)
+            with patch('app.worker.atrust.ATrust') as remote:
+                api = remote.return_value.session.return_value.__enter__.return_value
+                api.snapshot.return_value = self.current
+                api.update.side_effect = SafeError('connection lost after request')
+                with self.assertRaises(SafeError):
+                    run_deploy(db, job)
+                api.update.assert_called_once()
+                self.assertTrue(job.progress['submission_started'])
+            version = db.get(base.Version, self.version_id)
+            with patch('app.worker.atrust.ATrust') as remote:
+                api = remote.return_value.session.return_value.__enter__.return_value
+                api.snapshot.return_value = snapshot(version.cert_pem)
+                run_deploy(db, job)
+                api.update.assert_not_called()
+            self.assertEqual(db.get(Target, self.target_id).deployed_version_id, self.version_id)
+            self.assertEqual(job.progress['verified_fingerprint'], version.fingerprint)

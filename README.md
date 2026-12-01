@@ -151,3 +151,5 @@ ssh -L 18090:127.0.0.1:18090 your-user@your-server
 <img src="docs/images/wechat-contact.jpg" alt="维护者微信联系二维码，名片昵称 mmt-m" width="280">
 
 如果你已经有云账号、机房和发布流水线，希望有人协助把它们接起来，可以说明环境、目标数量和期望流程。独立部署、现有系统对接、产品适配和后续维护的范围见 [SERVICES](SERVICES.md)；首次联系请提供脱敏描述。
+
+aTrust WEB 应用证书接入（人工确认）：[配置与验证说明](docs/atrust.md)。
