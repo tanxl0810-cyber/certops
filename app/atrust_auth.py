@@ -1,5 +1,6 @@
 # Interactive aTrust login. Only the picture and a one-use identifier leave the server.
 import base64
+import json
 from datetime import timedelta
 from http.cookies import SimpleCookie
 
@@ -53,7 +54,7 @@ def challenge(db, row):
             ATrustTicket.credential_id == row.id, ATrustTicket.stage == 'challenge')):
         pending.encrypted = ''
     ticket = ATrustTicket(credential_id=row.id, owner=who, revision=atrust.digest(row.encrypted),
-                          stage='challenge', encrypted='', expires_at=now() + timedelta(minutes=2))
+                          stage='challenge', encrypted='', expires_at=now() + timedelta(seconds=60))
     db.add(ticket)
     db.commit()
     api = atrust.ATrust(secret)
@@ -80,6 +81,7 @@ def challenge(db, row):
                     raise SafeError('未获取到有效验证码图片，请刷新')
         except httpx.HTTPError:
             raise SafeError('验证码加载失败，请检查管理端网络') from None
+        ticket.expires_at = now() + timedelta(seconds=60)
         ticket.encrypted = seal({'cookies': cookie_header(api), 'auth': {k: auth.get(k) for k in
             ('security', 'antiReplayRand', 'firstAuth', 'pubKeyExp', 'pubKey', 'defaultDomain') if k in auth}})
         db.commit()
@@ -91,8 +93,13 @@ def authorize(db, row, user, identity, answer):
     secret = credential_secret(row)
     if not secret.get('password'):
         raise SafeError('请先编辑 aTrust 凭据，加密保存管理账号和密码')
-    if not isinstance(answer, str) or not 1 <= len(answer.strip()) <= 32 or not answer.isprintable():
-        raise SafeError('请填写图形验证码')
+    # The 2.5.16 point-selection widget uses a 272 x 192 canvas. Its lower
+    # 32 pixels contain the instructions and are not selectable.
+    if (not isinstance(answer, list) or len(answer) != 3 or
+            any(not isinstance(p, list) or len(p) != 2 or not all(type(n) is int for n in p)
+                or not (0 <= p[0] < 272 and 0 <= p[1] < 160) for p in answer)):
+        raise SafeError('请按图片下方提示依次点选三个位置')
+    proof = json.dumps({'coordinates': answer, 'width': 272, 'height': 192}, separators=(',', ':'))
     lifecycle.lock(db)
     who, revision = owner(db), atrust.digest(row.encrypted)
     ticket = db.scalar(select(ATrustTicket).where(ATrustTicket.id == identity,
@@ -114,7 +121,7 @@ def authorize(db, row, user, identity, answer):
         api.client = client
         for name, value in atrust.session_cookies(state['cookies']).items():
             client.cookies.set(name, value, domain=client.base_url.host, path='/')
-        result = api.password_login(state['auth'], answer.strip())
+        result = api.password_login(state['auth'], proof)
         if not isinstance(result, dict) or result.get('nextService'):
             raise SafeError('设备要求进一步认证，本次授权已停止')
         config = api.request('GET', '/api/v1/admin/getConfig')
@@ -148,7 +155,7 @@ def access(db, row, *, job_grant=None):
         query = query.where(ATrustTicket.owner == owner(db))
     grant = db.scalar(query.order_by(ATrustTicket.expires_at.desc()).limit(1))
     if not grant:
-        raise SafeError('请在 CertOps 输入 aTrust 图形验证码授权')
+        raise SafeError('请在 CertOps 点选 aTrust 图形验证码授权')
     state = unseal(grant.encrypted)
     login = db.get(LoginSession, state['session'])
     if not login or utc(login.expires_at) <= now():

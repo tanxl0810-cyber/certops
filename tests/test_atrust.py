@@ -349,7 +349,8 @@ class ManualDeploymentTests(base.BaseTest):
                 self.assertIn('code=fixture-captcha', request.headers['cookie'])
                 self.assertEqual(request.headers['x-csrf-token'], 'challenge-csrf')
                 body = json.loads(request.content)
-                self.assertEqual(body['graphCheckCode'], 'test-answer')
+                self.assertEqual(json.loads(body['graphCheckCode']), {
+                    'coordinates': [[30, 49], [149, 99], [234, 130]], 'width': 272, 'height': 192})
                 self.assertEqual(key.decrypt(bytes.fromhex(body['password']), padding.PKCS1v15()).decode(),
                                  SECRET['password'] + '_rand')
                 headers = {'Set-Cookie': 'ticket=fixture-logged-in; Path=/; Secure; HttpOnly'}
@@ -372,7 +373,7 @@ class ManualDeploymentTests(base.BaseTest):
             picture = self.client.post(base_path + '/challenge').json()
             self.assertTrue(picture['image'].startswith('data:image/jpeg;base64,'))
             self.assertNotIn('fixture-', str(picture))
-            answer = {'challenge_id': picture['challenge_id'], 'answer': 'test-answer'}
+            answer = {'challenge_id': picture['challenge_id'], 'answer': [[30, 49], [149, 99], [234, 130]]}
             response = self.client.post(base_path + '/authorize', json=answer)
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual(self.client.post(base_path + '/authorize', json=answer).status_code, 400)
@@ -400,18 +401,28 @@ class ManualDeploymentTests(base.BaseTest):
             other = self.client.post('/api/login', json={'username': 'admin', 'password': 'changed-strong-password-12345'})
             self.assertEqual(other.status_code, 200, other.text)
             self.client.headers['x-csrf-token'] = other.json()['csrf']
-            answer = {'challenge_id': picture['challenge_id'], 'answer': 'test-answer'}
+            answer = {'challenge_id': picture['challenge_id'], 'answer': [[30, 49], [149, 99], [234, 130]]}
             self.assertEqual(self.client.post(base_path + '/authorize', json=answer).status_code, 400)
             answer['challenge_id'] = self.client.post(base_path + '/challenge').json()['challenge_id']
             self.interactive()
             self.assertEqual(self.client.post(base_path + '/authorize', json=answer).status_code, 400)
             self.assertEqual(self.login_calls, 0)
 
+    def test_point_selection_rejects_missing_and_out_of_bounds_coordinates(self):
+        path = self.interactive()
+        with self.fake_device():
+            picture = self.client.post(path + '/challenge').json()
+            for bad in ([], [[1, 2], [4, 4]], [[3, 4], [10, 15], [100, 160]],
+                        [[1, 6], [272, 12], [30, 50]], [[False, 5], [10, 12], [4, 9]]):
+                data = {'challenge_id': picture['challenge_id'], 'answer': bad}
+                self.assertEqual(self.client.post(path + '/authorize', json=data).status_code, 400)
+            self.assertEqual(self.login_calls, 0)
+
     def test_captcha_secondary_auth_stops_without_grant_or_retry(self):
         base_path = self.interactive()
         with self.fake_device('auth/otp'):
             picture = self.client.post(base_path + '/challenge').json()
-            data = {'challenge_id': picture['challenge_id'], 'answer': 'test-answer'}
+            data = {'challenge_id': picture['challenge_id'], 'answer': [[30, 49], [149, 99], [234, 130]]}
             for _ in range(2):
                 self.assertEqual(self.client.post(base_path + '/authorize', json=data).status_code, 400)
             self.assertEqual(self.login_calls, 1)

@@ -20,7 +20,7 @@ function date(value) { return value ? new Date(value).toLocaleString('zh-CN', {t
   </section>
   <div v-if="plan.targets.length" class="table-wrap"><table class="relationship-table"><thead><tr><th>服务 / 域名</th><th>实际更新位置</th><th>校验结果</th></tr></thead><tbody><tr v-for="t in plan.targets" :key="t.id"><td><strong>{{ t.name }}</strong><small>{{ t.domain }}</small><small v-if="t.destination.cloud_scope !== t.domain">云端范围：{{ t.destination.cloud_scope }}</small></td><td><ServiceDestination :destination="t.destination" /></td><td><span :class="['badge',t.reason?'bad':'good']">{{ t.reason?'需要处理':'可以部署' }}</span><small v-if="t.reason" class="danger">{{ t.reason }}</small></td></tr></tbody></table></div>
   <div v-for="t in plan.targets.filter(r=>r.authorize_credential)" :key="t.id" class="info-bar">
-   <strong>{{t.name}}</strong> <button class="primary" :disabled="busy" @click="$emit('authorize',t.authorize_credential)">输入验证码授权</button>
+   <strong>{{t.name}}</strong> <button class="primary" :disabled="busy" @click="$emit('authorize',t.authorize_credential)">点选验证码授权</button>
   </div>
   <div v-if="plan.blockers.length"  class="error" role="alert"><strong>暂不能提交部署</strong><ul><li v-for="reason in plan.blockers" :key="reason">{{ reason }}</li></ul></div>
   <details v-if="plan.skipped.length"><summary>本次不更新的绑定目标 · {{ plan.skipped.length }}</summary><ul class="preview-skipped"><li v-for="t in plan.skipped" :key="t.id"><strong>{{ t.name }}</strong> · {{ t.domain }}<span>{{ t.reason }}</span></li></ul></details>

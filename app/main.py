@@ -59,7 +59,7 @@ async def lifespan(app):
     yield
 
 
-app = FastAPI(title='域名证书控制台', version='1.8.0', docs_url=None, redoc_url=None,
+app = FastAPI(title='域名证书控制台', version='1.8.1', docs_url=None, redoc_url=None,
               openapi_url=None, lifespan=lifespan)
 Db = Annotated[object, Depends(get_db)]
 app.include_router(pipeline.router)
@@ -95,7 +95,7 @@ class LoginInput(Input):
 @app.get('/healthz')
 def health(db: Db):
     db.execute(text('SELECT 1'))
-    return {'status': 'ok', 'service': 'certops', 'version': '1.8.0'}
+    return {'status': 'ok', 'service': 'certops', 'version': '1.8.1'}
 
 
 @app.get('/api/auth/options')
@@ -411,7 +411,7 @@ def atrust_challenge(identity: str, request: Request, db: Db):
 
 class ATrustAnswer(Input):
     challenge_id: str = Field(max_length=36)
-    answer: str
+    answer: list
 
 
 @app.post('/api/atrust/{identity}/authorize')
