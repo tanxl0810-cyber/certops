@@ -59,7 +59,7 @@ async def lifespan(app):
     yield
 
 
-app = FastAPI(title='域名证书控制台', version='1.7.1', docs_url=None, redoc_url=None,
+app = FastAPI(title='域名证书控制台', version='1.7.2', docs_url=None, redoc_url=None,
               openapi_url=None, lifespan=lifespan)
 Db = Annotated[object, Depends(get_db)]
 app.include_router(pipeline.router)
@@ -95,7 +95,7 @@ class LoginInput(Input):
 @app.get('/healthz')
 def health(db: Db):
     db.execute(text('SELECT 1'))
-    return {'status': 'ok', 'service': 'certops', 'version': '1.7.1'}
+    return {'status': 'ok', 'service': 'certops', 'version': '1.7.2'}
 
 
 @app.get('/api/auth/options')
@@ -717,7 +717,11 @@ def target_public(row, exclusion=None):
 def targets(request: Request, db: Db):
     admin(request, db)
     markers = {e.target_id: e for e in db.scalars(select(TargetExclusion))}
-    return [target_public(t, markers.get(t.id)) for t in db.scalars(select(Target).order_by(Target.created_at.desc()))]
+    archived_versions = dict(db.execute(select(Version.id, ResourceArchive.name).join(
+        ResourceArchive, ResourceArchive.resource_id == Version.certificate_id
+    ).where(ResourceArchive.kind == 'certificate', Version.id.in_(select(Target.previous_version_id)))).all())
+    return [{**target_public(t, markers.get(t.id)), 'archived_rollback': archived_versions.get(t.previous_version_id)}
+            for t in db.scalars(select(Target).order_by(Target.created_at.desc()))]
 
 
 @app.get('/api/cloud-resources')
@@ -965,18 +969,17 @@ def deletion_check(collection: str, identity: str, request: Request, db: Db):
     admin(request, db)
     kind = resource_kind(collection)
     row = get_or_404(db, lifecycle.MODELS[kind], identity)
-    refs = lifecycle.blockers(db, kind, identity)
-    return {'id': row.id, 'name': row.name, 'can_delete': not refs, 'blockers': refs}
+    return {'id': row.id, 'name': row.name, **lifecycle.deletion_plan(db, kind, identity)}
 
 
 @app.delete('/api/{collection}/{identity}')
-def delete_resource(collection: str, identity: str, request: Request, db: Db):
+def delete_resource(collection: str, identity: str, request: Request, db: Db, rollback_digest: str | None = None):
     user = admin(request, db)
     kind = resource_kind(collection)
-    refs = lifecycle.archive(db, kind, identity, user.username)
+    refs = lifecycle.archive(db, kind, identity, user.username, rollback_digest)
     if refs:
         return JSONResponse({'detail': '仍被引用或存在未结束的任务，暂不能删除', 'blockers': refs}, status_code=409)
-    audit(db, user.username, kind + '_deleted', identity, recoverable=True)
+    audit(db, user.username, kind + '_deleted', identity, recoverable=True, rollback_digest=rollback_digest)
     db.commit()
     return {'ok': True, 'recoverable': True}
 

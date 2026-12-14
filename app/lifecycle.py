@@ -1,4 +1,6 @@
 """Recoverable removal of unused console resources, preserving encrypted history."""
+import hashlib
+import json
 from sqlalchemy import select, text
 from .db import (Certificate, Credential, Job, PipelineExecution, ResourceArchive,
                  Target, TargetExclusion, Version, now, setting)
@@ -70,21 +72,34 @@ def target_busy(db, identity):
     return any(j.target_id == identity for j in pending_jobs(db))
 
 
-def blockers(db, kind, identity):
-    refs = []
+def deletion_plan(db, kind, identity):
+    refs, rollbacks = [], []
     def add(category, row, message):
         refs.append({'kind': category, 'id': row.id, 'name': getattr(row, 'name', row.id), 'reason': message})
 
     jobs = pending_jobs(db)
     if kind == 'certificate':
-        version_ids = set(db.scalars(select(Version.id).where(Version.certificate_id == identity)))
-        for target in db.scalars(select(Target)):
+        versions = dict(db.execute(select(Version.id, Version.fingerprint).where(
+            Version.certificate_id == identity)).all())
+        busy = {j.target_id for j in jobs}
+        for target in db.scalars(select(Target).order_by(Target.id)):
             if target.certificate_id == identity:
-                add('target', target, '部署目标仍绑定此证书（含停用目标）')
-            elif target.deployed_version_id in version_ids or target.previous_version_id in version_ids:
-                add('target', target, '部署目标仍保留此证书的已部署或回退版本')
+                add('target', target, '目标仍绑定此证书，请先更换绑定（含停用目标）')
+            elif target.deployed_version_id in versions:
+                add('target', target, '最近部署记录仍为此证书，请先核实当前版本并完成换证')
+            elif target.previous_version_id in versions:
+                current = db.get(Version, target.deployed_version_id) if target.deployed_version_id else None
+                if not current or current.certificate_id != target.certificate_id:
+                    add('target', target, '此证书是回退版本，当前绑定尚无匹配的部署记录')
+                elif current.fingerprint in versions.values() or (target.observed or {}).get('fingerprint') in versions.values():
+                    add('target', target, '当前部署或最近检查仍匹配此回退版本，请先检查实际证书')
+                elif target.id in busy:
+                    add('target', target, '此目标有未结束的任务，请稍后再试')
+                else:
+                    rollbacks.append({'id': target.id, 'name': target.name, 'domain': target.domain,
+                                      'current_id': current.id, 'previous_id': target.previous_version_id})
         for job in jobs:
-            if job.certificate_id == identity or job.version_id in version_ids:
+            if job.certificate_id == identity or job.version_id in versions:
                 add('job', job, '关联任务尚未结束')
     elif kind == 'credential':
         for cert in db.scalars(select(Certificate).where(visible(Certificate))):
@@ -103,10 +118,13 @@ def blockers(db, kind, identity):
             if (job.args.get('credential_id') == identity or
                     execution and execution.snapshot.get('credential_id') == identity):
                 add('job', job, '关联任务尚未结束')
-    return refs
+    # Keep the rollback pointers. While the certificate is in the trash, the
+    # normal archive checks prevent both rollback previews and submissions.
+    digest = hashlib.sha256(json.dumps([identity, rollbacks], sort_keys=True).encode()).hexdigest() if rollbacks else None
+    return {'can_delete': not refs, 'blockers': refs, 'rollbacks': rollbacks, 'rollback_digest': digest}
 
 
-def archive(db, kind, identity, actor):
+def archive(db, kind, identity, actor, rollback_digest=None):
     lock(db)
     model = MODELS[kind]
     row = db.get(model, identity)
@@ -114,9 +132,11 @@ def archive(db, kind, identity, actor):
         raise SafeError('记录不存在')
     if archived(db, model, identity):
         return []
-    refs = blockers(db, kind, identity)
-    if refs:
-        return refs
+    plan = deletion_plan(db, kind, identity)
+    if plan['blockers']:
+        return plan['blockers']
+    if rollback_digest != plan['rollback_digest']:
+        raise SafeError('回退范围尚未确认或已变化，请重新核对后再移入回收站')
     if kind == 'certificate':
         row.enabled = row.auto_renew = row.auto_deploy = False
     db.add(ResourceArchive(kind=kind, resource_id=identity, name=row.name, deleted_by=actor))

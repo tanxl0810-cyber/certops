@@ -149,6 +149,54 @@ class LifecycleTests(base.BaseTest):
             db.commit()
         self.assertEqual(self.client.delete('/api/certificates/' + old_id).status_code, 409)
 
+    def test_rollback_archive_requires_current_preview_and_preserves_history(self):
+        old, previous, _, _ = self.certificate('prior')
+        new, deployed, _, _ = self.certificate('replacement')
+        with Session() as db:
+            target = Target(name='host', kind='nginx', domain='api.example.test', resource_key='host',
+                            certificate_id=new, deployed_version_id=deployed, previous_version_id=previous)
+            db.add(target); db.commit(); tid = target.id
+        url = '/api/certificates/' + old
+        preview = self.client.get(url + '/deletion-check').json()
+        self.assertTrue(preview['can_delete'])
+        self.assertEqual([t['id'] for t in preview['rollbacks']], [tid])
+        self.assertEqual(self.client.delete(url).status_code, 400)
+        with Session() as db:
+            db.get(Target, tid).name = 'renamed'
+            db.commit()
+        self.assertEqual(self.client.delete(url, params={'rollback_digest': preview['rollback_digest']}).status_code, 400)
+        updated = self.client.get(url + '/deletion-check').json()
+        self.assertEqual(self.client.delete(url, params={'rollback_digest': updated['rollback_digest']}).status_code, 200)
+        target = self.client.get('/api/targets').json()[0]
+        self.assertEqual(target['archived_rollback'], 'prior')
+        self.assertEqual((target['certificate_id'], target['deployed_version_id'], target['previous_version_id']),
+                         (new, deployed, previous))
+        endpoint = '/api/targets/' + tid
+        self.assertEqual(self.client.get(endpoint + '/deploy-preview?action=rollback').status_code, 410)
+        self.assertEqual(self.client.post(endpoint + '/rollback', json={}).status_code, 410)
+        self.assertEqual(self.client.post('/api/trash/certificate/' + old + '/restore').status_code, 200)
+        self.assertIsNone(self.client.get('/api/targets').json()[0]['archived_rollback'])
+        self.assertEqual(self.client.get(endpoint + '/deploy-preview?action=rollback').status_code, 200)
+
+    def test_rollback_archive_rechecks_observed_fingerprint_and_pending_work(self):
+        old, previous, _, _ = self.certificate('prior')
+        new, deployed, _, _ = self.certificate('replacement')
+        with Session() as db:
+            target = Target(name='host', kind='nginx', domain='api.example.test', resource_key='host',
+                            certificate_id=new, deployed_version_id=deployed, previous_version_id=previous)
+            db.add(target); db.commit(); tid = target.id
+        url = '/api/certificates/' + old
+        params = {'rollback_digest': self.client.get(url + '/deletion-check').json()['rollback_digest']}
+        with Session() as db:
+            db.get(Target, tid).observed = {'fingerprint': db.get(Version, previous).fingerprint}
+            db.commit()
+        self.assertEqual(self.client.delete(url, params=params).status_code, 409)
+        with Session() as db:
+            db.get(Target, tid).observed = {}
+            enqueue(db, 'deploy', new, tid, deployed)
+            db.commit()
+        self.assertEqual(self.client.delete(url, params=params).status_code, 409)
+
     def test_active_jobs_block_deletion_and_failed_jobs_cannot_reuse_deleted_resources(self):
         credential = self.credential()
         certificate, _, _, _ = self.certificate()
