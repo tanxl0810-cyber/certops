@@ -150,6 +150,9 @@ def validate_target_deploy(version, target):
     if target.domain.startswith('*.'):
         raise SafeError('请先在目标配置中填写具体业务域名，用于部署后的 TLS 检查')
     validate_deploy(version, target.domain)
+    if getattr(target, 'kind', None) == 'atrust':
+        for name in target.config.get('tls_domains', []):
+            validate_deploy(version, name)
     for scope in target.config.get('required_domains', []):
         validate_deploy(version, scope)
 

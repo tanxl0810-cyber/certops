@@ -293,11 +293,129 @@ class ManualDeploymentTests(base.BaseTest):
         with Session() as db:
             target = db.get(Target, self.target_id)
             target.observed = {**self.current['current'], 'ok': True, 'verification_source': 'atrust_api'}
-            with patch('app.atrust.read_snapshot', side_effect=SafeError('network unavailable')):
+            with patch('app.atrust_tls.inspect', side_effect=SafeError('network unavailable')):
                 observed = run_probe(db, target)
             self.assertTrue(observed['probe_failed'])
             self.assertFalse(observed['version_matches'])
             self.assertIsNone(observed['fingerprint'])
+
+    def test_business_probe_without_login_reports_partial_dns_and_mismatch(self):
+        with Session() as db:
+            target = db.get(Target, self.target_id)
+            target.config = {**target.config, 'tls_domains': ['api.example.test', 'dns.example.test', 'old.example.test']}
+            current = db.get(base.Version, self.version_id).fingerprint
+            def check(name, context, expected):
+                self.assertEqual(expected, current)
+                if name.startswith('dns.'):
+                    return {'domain': name, 'ok': False, 'error': 'DNS 无法解析'}
+                ok = name.startswith('api.')
+                return {'domain': name, 'ok': ok, 'error': '' if ok else '指纹不一致',
+                        'fingerprint': current if ok else 'b'*64,
+                        'not_after': (now() + timedelta(days=32 if ok else 2)).isoformat()}
+            with patch('app.atrust_tls.endpoint', side_effect=check), patch('app.worker.credential_secret') as login:
+                result = run_probe(db, target)
+                login.assert_not_called()
+            self.assertEqual((result['verified_count'], result['total']), (1, 3))
+            self.assertIsNone(result['fingerprint'])
+            self.assertFalse(result['ok'])
+            self.assertFalse(result['version_matches'])
+            self.assertIn('DNS', result['error'])
+            self.assertLessEqual(result['days_left'], 2)
+
+    def interactive(self):
+        result = self.client.patch('/api/credentials/' + self.credential_id, json={
+            'name': 'interactive', 'kind': 'atrust', 'secrets': {'auth_mode': 'captcha'}})
+        self.assertEqual(result.status_code, 200)
+        return '/api/atrust/' + self.credential_id
+
+    def fake_device(self, next_service=''):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        self.login_calls = 0
+        def handler(request):
+            path = request.url.path
+            headers = {}
+            if path.endswith('admin/getConfig'):
+                data = {'appversion': atrust.SUPPORTED_VERSION, 'security': {'csrfToken': 'fixture-csrf'}}
+            elif path.endswith('public/authConfig'):
+                data = {'antiReplayRand': 'rand', 'firstAuth': ['auth/psw'], 'security': {'csrfToken': 'challenge-csrf'},
+                        'pubKeyExp': '65537', 'pubKey': format(key.public_key().public_numbers().n, 'x')}
+                headers = {'Set-Cookie': 'ticket=fixture-start; Path=/; Secure; HttpOnly'}
+            elif path.endswith('public/checkCode'):
+                self.assertIn('ticket=fixture-start', request.headers['cookie'])
+                return httpx.Response(200, content=b'\xff\xd8\xffsample', headers={'Content-Type': 'image/jpeg',
+                                      'Set-Cookie': 'code=fixture-captcha; Path=/; Secure'})
+            elif path.endswith('auth/psw'):
+                self.login_calls += 1
+                self.assertIn('code=fixture-captcha', request.headers['cookie'])
+                self.assertEqual(request.headers['x-csrf-token'], 'challenge-csrf')
+                body = json.loads(request.content)
+                self.assertEqual(body['graphCheckCode'], 'test-answer')
+                self.assertEqual(key.decrypt(bytes.fromhex(body['password']), padding.PKCS1v15()).decode(),
+                                 SECRET['password'] + '_rand')
+                headers = {'Set-Cookie': 'ticket=fixture-logged-in; Path=/; Secure; HttpOnly'}
+                data = {'nextService': next_service}
+            elif path.endswith('cert/queryAll'):
+                self.assertIn('ticket=fixture-logged-in', request.headers['cookie'])
+                data = {'count': 0, 'data': []}
+            else:
+                self.fail(path)
+            return httpx.Response(200, json={'code': 0, 'data': data}, headers=headers)
+        return patch.object(atrust.ATrust, 'connection', side_effect=lambda: httpx.Client(
+            base_url=SECRET['base_url'], transport=httpx.MockTransport(handler)))
+
+    def test_captcha_scoped_one_use_without_implicit_deployment(self):
+        from app.db import ATrustTicket
+        base_path = self.interactive()
+        uri = f'/api/targets/{self.target_id}/deploy-preview'
+        self.assertFalse(self.client.get(uri).json()['can_submit'])
+        with self.fake_device():
+            picture = self.client.post(base_path + '/challenge').json()
+            self.assertTrue(picture['image'].startswith('data:image/jpeg;base64,'))
+            self.assertNotIn('fixture-', str(picture))
+            answer = {'challenge_id': picture['challenge_id'], 'answer': 'test-answer'}
+            response = self.client.post(base_path + '/authorize', json=answer)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(self.client.post(base_path + '/authorize', json=answer).status_code, 400)
+            self.assertEqual(self.login_calls, 1)
+            self.assertEqual(self.client.get(base_path + '/certificates').status_code, 200)
+            preview = self.client.get(uri)
+            self.assertTrue(preview.json()['can_submit'], preview.text)
+            self.assertNotIn('fixture-logged-in', response.text + preview.text)
+            self.assertNotIn('_grant_id', preview.text)
+            with Session() as db:
+                self.assertEqual(db.scalar(select(func.count()).select_from(Job)), 0)
+                grant = db.scalar(select(ATrustTicket).where(ATrustTicket.stage == 'grant'))
+                self.assertNotIn('fixture-logged-in', grant.encrypted)
+                job = self.confirmed_job(db)
+                self.assertNotIn('fixture-logged-in', json.dumps(job.args))
+                grant.expires_at = now() - timedelta(seconds=1)
+                db.commit()
+                with self.assertRaisesRegex(SafeError, '验证码'):
+                    run_deploy(db, job)
+
+    def test_captcha_rejects_other_login_or_credential_revision(self):
+        base_path = self.interactive()
+        with self.fake_device():
+            picture = self.client.post(base_path + '/challenge').json()
+            other = self.client.post('/api/login', json={'username': 'admin', 'password': 'changed-strong-password-12345'})
+            self.assertEqual(other.status_code, 200, other.text)
+            self.client.headers['x-csrf-token'] = other.json()['csrf']
+            answer = {'challenge_id': picture['challenge_id'], 'answer': 'test-answer'}
+            self.assertEqual(self.client.post(base_path + '/authorize', json=answer).status_code, 400)
+            answer['challenge_id'] = self.client.post(base_path + '/challenge').json()['challenge_id']
+            self.interactive()
+            self.assertEqual(self.client.post(base_path + '/authorize', json=answer).status_code, 400)
+            self.assertEqual(self.login_calls, 0)
+
+    def test_captcha_secondary_auth_stops_without_grant_or_retry(self):
+        base_path = self.interactive()
+        with self.fake_device('auth/otp'):
+            picture = self.client.post(base_path + '/challenge').json()
+            data = {'challenge_id': picture['challenge_id'], 'answer': 'test-answer'}
+            for _ in range(2):
+                self.assertEqual(self.client.post(base_path + '/authorize', json=data).status_code, 400)
+            self.assertEqual(self.login_calls, 1)
+            self.assertEqual(self.client.get(base_path + '/certificates').status_code, 400)
 
     def confirmed_job(self, db):
         preview = self.client.get(f'/api/targets/{self.target_id}/deploy-preview').json()

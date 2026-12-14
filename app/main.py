@@ -33,7 +33,7 @@ from . import pipeline
 from . import lifecycle
 from . import exclusions
 from . import relationships
-from . import atrust
+from . import atrust, atrust_auth, atrust_tls
 
 
 class OAuthAccessFilter(logging.Filter):
@@ -59,7 +59,7 @@ async def lifespan(app):
     yield
 
 
-app = FastAPI(title='域名证书控制台', version='1.7.2', docs_url=None, redoc_url=None,
+app = FastAPI(title='域名证书控制台', version='1.8.0', docs_url=None, redoc_url=None,
               openapi_url=None, lifespan=lifespan)
 Db = Annotated[object, Depends(get_db)]
 app.include_router(pipeline.router)
@@ -95,7 +95,7 @@ class LoginInput(Input):
 @app.get('/healthz')
 def health(db: Db):
     db.execute(text('SELECT 1'))
-    return {'status': 'ok', 'service': 'certops', 'version': '1.7.2'}
+    return {'status': 'ok', 'service': 'certops', 'version': '1.8.0'}
 
 
 @app.get('/api/auth/options')
@@ -226,7 +226,9 @@ def change_password(data: PasswordInput, request: Request, db: Db):
 
 
 def admin(request, db):
-    return authenticate(request, db)[0]
+    user, login = authenticate(request, db)
+    db.info['atrust_login'] = login.token_hash
+    return user
 
 
 def get_or_404(db, model, identity):
@@ -277,7 +279,8 @@ def credential_public(row):
 def credential_summary(kind, data):
     if kind == 'atrust':
         return {'base_url': atrust.origin(data['base_url']), 'username': data.get('username', ''),
-                'auth_mode': data.get('auth_mode', 'password'), 'authentication': '已加密保存',
+                'auth_mode': data.get('auth_mode', 'password'),
+                'authentication': '已加密保存' if data.get('password') or data.get('session_cookie') else '待配置',
                 'custom_ca': bool(data.get('manager_ca_pem'))}
     if kind == 'aliyun':
         ak = data.get('access_key_id', '')
@@ -325,6 +328,12 @@ def save_credential(db, data, row=None):
         if values.get('test_pipeline_id'):
             Yunxiao.identifier(values['test_pipeline_id'])
     if data.kind == 'atrust':
+        if row:
+            previous = unseal(row.encrypted)
+            if any(values.get(k) != previous.get(k) for k in ('base_url', 'manager_ca_pem', 'username')):
+                needed = 'session_cookie' if values.get('auth_mode') == 'session' else 'password'
+                if previous.get(needed) and not data.secrets.get(needed):
+                    raise SafeError('管理端、CA 或账号已改变，请重新填写认证信息')
         atrust.validate_secret(values)
         values['base_url'] = atrust.origin(values['base_url'])
         if values.get('auth_mode') == 'session':
@@ -382,6 +391,7 @@ def test_credential(identity: str, request: Request, db: Db):
         Yunxiao(secret).pipeline(secret['test_pipeline_id'])
         message = '云效流水线读取成功；测试不会触发流水线'
     elif row.kind == 'atrust':
+        secret, _ = atrust_auth.access(db, row)
         with atrust.ATrust(secret).session() as api:
             count = len(api.certificates())
         message = f'aTrust 2.5.16 认证及证书读取成功，共 {count} 个非内置 WEB 应用证书；未执行换证'
@@ -393,13 +403,31 @@ def test_credential(identity: str, request: Request, db: Db):
     return {'ok': True, 'message': message}
 
 
+@app.post('/api/atrust/{identity}/challenge')
+def atrust_challenge(identity: str, request: Request, db: Db):
+    admin(request, db)
+    return atrust_auth.challenge(db, get_or_404(db, Credential, identity))
+
+
+class ATrustAnswer(Input):
+    challenge_id: str = Field(max_length=36)
+    answer: str
+
+
+@app.post('/api/atrust/{identity}/authorize')
+def atrust_authorize(identity: str, data: ATrustAnswer, request: Request, db: Db):
+    user = admin(request, db)
+    return atrust_auth.authorize(db, get_or_404(db, Credential, identity), user, data.challenge_id, data.answer)
+
+
 @app.get('/api/atrust/{identity}/certificates')
 def atrust_inventory(identity: str, request: Request, db: Db):
     admin(request, db)
     row = get_or_404(db, Credential, identity)
     if row.kind != 'atrust':
         raise SafeError('请选择 aTrust 管理凭据')
-    with atrust.ATrust(unseal(row.encrypted)).session() as api:
+    secret, _ = atrust_auth.access(db, row)
+    with atrust.ATrust(secret).session() as api:
         return {'certificates': api.certificates(), 'version': api.version.splitlines()[0]}
 
 
@@ -635,6 +663,7 @@ def save_target(db, data, row=None):
         raise SafeError('请填写完整的产品部署配置')
     if data.kind == 'atrust':
         atrust.identifier(data.config.get('remote_cert_id'))
+        data.config['tls_domains'] = atrust_tls.domains(data.config, domain)
         if data.auto_deploy:
             raise SafeError('aTrust 首期仅支持人工确认部署，不能开启自动部署')
         if len(str(data.config.get('remote_cert_name', ''))) > 128:
@@ -672,6 +701,8 @@ def save_target(db, data, row=None):
         version = db.get(Version, certificate.latest_version_id) if certificate.latest_version_id else None
         if version and not covers(version.domains, domain):
             raise SafeError('所选证书没有覆盖目标域名，请选择匹配的单域名或通配符证书')
+        if data.kind == 'atrust' and version and any(not covers(version.domains, n) for n in data.config['tls_domains']):
+            raise SafeError('绑定证书未覆盖所有 TLS 巡检域名')
         if version and any(not covers(version.domains, scope) for scope in required):
             raise SafeError('所选证书未覆盖此云资源的全部证书范围，替换会影响其他域名')
     if row and lifecycle.target_busy(db, row.id):

@@ -57,11 +57,11 @@ def identifier(value):
 def validate_secret(secret):
     origin(secret.get('base_url', ''))
     mode = secret.get('auth_mode', 'password')
-    if mode not in ('password', 'session'):
+    if mode not in ('password', 'session', 'captcha'):
         raise SafeError('aTrust 认证方式不支持')
     if mode == 'session':
         session_cookies(secret.get('session_cookie'))
-    else:
+    elif mode != 'captcha' or secret.get('username') or secret.get('password'):
         if any(not isinstance(secret.get(k), str) or not secret[k] for k in ('username', 'password')):
             raise SafeError('请配置 aTrust 管理账号和密码')
         if len(secret['username']) > 160 or len(secret['password'].encode()) > 200:
@@ -125,20 +125,25 @@ class ATrust:
         if not isinstance(value, dict) or value.get('code') != 0:
             if isinstance(value, dict) and (str(value.get('message', value.get('msg', ''))).startswith('GRAPH_CHECK_CODE_')
                     or isinstance(value.get('data'), dict) and value['data'].get('graphCheckCodeEnable')):
-                raise SafeError('aTrust 密码登录要求人工图形验证，请改用“已登录会话授权”并在控制台加密保存会话')
+                raise SafeError('aTrust 需要有效的图形验证码，请使用「账号密码 + 图形验证码」并刷新验证码')
             code = value.get('code') if isinstance(value, dict) and isinstance(value.get('code'), int) else '格式异常'
             # Never echo remote bodies: these may include submitted PFX/passwords.
             raise SafeError(f'aTrust 接口返回错误（{code}）；如需验证码或二次认证，请先在平台处理')
         return value.get('data', {})
 
-    @contextmanager
-    def session(self):
+    def connection(self):
         verify = ssl.create_default_context(cadata=self.secret.get('manager_ca_pem') or None)
-        with httpx.Client(base_url=self.base_url, verify=verify, timeout=25,
+        return httpx.Client(base_url=self.base_url, verify=verify, timeout=25,
                           trust_env=False, follow_redirects=False, transport=self.transport,
                           headers={'Origin': self.base_url, 'Referer': self.base_url + '/portal/index.html',
                                    'x-sdp-clienttimezone': '480',
-                                   'x-sdp-rid': base64.b64encode(urlsplit(self.base_url).netloc.encode()).decode()}) as client:
+                                   'x-sdp-rid': base64.b64encode(urlsplit(self.base_url).netloc.encode()).decode()})
+
+    @contextmanager
+    def session(self):
+        if self.secret.get('auth_mode') == 'captcha':
+            raise SafeError('请先在 CertOps 输入 aTrust 图形验证码授权')
+        with self.connection() as client:
             self.client = client
             logged_in = False
             try:
@@ -158,26 +163,12 @@ class ATrust:
                     yield self
                     return
                 auth = self.request('GET', '/passport/v1/public/authConfig', params={'needTicket': 1})
-                token = auth.get('security', {}).get('csrfToken')
-                if not token or not auth.get('antiReplayRand') or 'auth/psw' not in auth.get('firstAuth', []):
-                    raise SafeError('aTrust 未提供支持的密码登录流程，请检查账号认证方式')
-                client.headers['x-csrf-token'] = token
-                try:
-                    key = rsa.RSAPublicNumbers(int(auth['pubKeyExp']), int(auth['pubKey'], 16)).public_key()
-                    encrypted = key.encrypt((self.secret['password'] + '_' + auth['antiReplayRand']).encode(),
-                                            padding.PKCS1v15()).hex()
-                except (KeyError, ValueError, TypeError):
-                    raise SafeError('aTrust 登录加密参数不受支持') from None
-                username = self.secret['username']
-                if '@' not in username:
-                    username += '@' + auth.get('defaultDomain', 'local')
-                result = self.request('POST', '/passport/v1/auth/psw', data={
-                    'username': username, 'password': encrypted, 'rememberPwd': '0'})
+                result = self.password_login(auth)
                 logged_in = True
                 if result.get('nextService'):
                     raise SafeError('aTrust 账号要求二次认证，已停止；请配置允许此集成的认证方式')
                 config = self.request('GET', '/api/v1/admin/getConfig')
-                client.headers['x-csrf-token'] = config.get('security', {}).get('csrfToken') or token
+                client.headers['x-csrf-token'] = config.get('security', {}).get('csrfToken') or client.headers['x-csrf-token']
                 yield self
             finally:
                 if logged_in:
@@ -186,6 +177,25 @@ class ATrust:
                     except SafeError:
                         pass
                 self.client = None
+
+    def password_login(self, auth, answer=None):
+        token = auth.get('security', {}).get('csrfToken')
+        if not token or not auth.get('antiReplayRand') or 'auth/psw' not in auth.get('firstAuth', []):
+            raise SafeError('aTrust 未提供支持的密码登录流程，请检查账号认证方式')
+        self.client.headers['x-csrf-token'] = token
+        try:
+            key = rsa.RSAPublicNumbers(int(auth['pubKeyExp']), int(auth['pubKey'], 16)).public_key()
+            encrypted = key.encrypt((self.secret['password'] + '_' + auth['antiReplayRand']).encode(),
+                                    padding.PKCS1v15()).hex()
+        except (KeyError, ValueError, TypeError):
+            raise SafeError('aTrust 登录加密参数不受支持') from None
+        username = self.secret['username']
+        if '@' not in username:
+            username += '@' + auth.get('defaultDomain', 'local')
+        payload = {'username': username, 'password': encrypted, 'rememberPwd': '0'}
+        if answer is not None:
+            payload['graphCheckCode'] = answer
+        return self.request('POST', '/passport/v1/auth/psw', data=payload)
 
     def certificates(self):
         result = []

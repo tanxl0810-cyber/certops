@@ -14,7 +14,7 @@ from . import sshdeploy
 from . import pipeline
 from . import lifecycle
 from . import exclusions
-from . import atrust
+from . import atrust, atrust_auth, atrust_tls
 
 log = logging.getLogger('certops.worker')
 ACTIVE = ('queued', 'running', 'waiting')
@@ -89,16 +89,19 @@ def run_probe(db, target):
     previous = target.observed or {}
     try:
         if target.kind == 'atrust':
-            snapshot = atrust.read_snapshot(credential_secret(db, target.credential_id, 'atrust'), target.config)
-            observed = {**snapshot['current'], 'ok': utc(datetime.fromisoformat(snapshot['current']['not_before'])) <= now()
-                        < utc(datetime.fromisoformat(snapshot['current']['not_after'])),
-                        'verification_source': 'atrust_api', 'remote_cert_id': snapshot['id'],
-                        'applications': snapshot['applications']}
+            cert = db.get(Certificate, target.certificate_id) if target.certificate_id else None
+            latest = db.get(Version, cert.latest_version_id) if cert and cert.latest_version_id else None
+            observed = atrust_tls.inspect(target, latest.fingerprint if latest else None)
+            if not observed['ok'] and setting(db, 'notifications').get('enabled'):
+                issues = [(r['domain'], r.get('error')) for r in observed['endpoints'] if not r['ok']]
+                key = f'atrust-tls:{target.id}:{atrust.digest(issues)}:{(now()+timedelta(hours=8)).date()}'
+                add_alert(db, key, 'aTrust 业务入口 TLS 巡检异常',
+                          f"目标：{target.name}\n通过 {observed['verified_count']}/{observed['total']}\n{observed['error']}")
         else:
             observed = probe(target.domain, target.config.get('probe_address') or target.domain,
                              target.config.get('probe_port') or 443, ca_pem=target.config.get('ca_pem'))
         observed['observed_at'] = now().isoformat()
-        if target.certificate_id:
+        if target.certificate_id and target.kind != 'atrust':
             certificate = db.get(Certificate, target.certificate_id)
             latest = db.get(Version, certificate.latest_version_id) if certificate and certificate.latest_version_id else None
             observed['expected_fingerprint'] = latest.fingerprint if latest else None
@@ -106,12 +109,14 @@ def run_probe(db, target):
         target.observed = observed
         if previous.get('error') or previous.get('ok') is False:
             if observed.get('ok') and observed.get('version_matches', True):
-                add_alert(db, f'recovery:{target.id}:{previous.get("error", previous.get("fingerprint"))}:{observed["fingerprint"]}',
+                cause = atrust.digest(previous.get('error') or previous.get('fingerprint'))
+                add_alert(db, f'recovery:{target.id}:{cause}:{observed["fingerprint"]}',
                           '证书检查已恢复', f'域名：{target.domain}\n目标：{target.name}\n实际 TLS 检查已通过。')
     except Exception as exc:
         target.observed = {**previous, 'ok': False, 'error': clean_error(exc), 'probe_failed': True}
         if target.kind == 'atrust':
-            target.observed = {**target.observed, 'fingerprint': None, 'version_matches': False}
+            target.observed = {'ok': False, 'error': clean_error(exc), 'probe_failed': True,
+                               'verification_source': 'atrust_tls', 'fingerprint': None, 'version_matches': False}
     target.checked_at = now()
     db.commit()
     return target.observed
@@ -123,7 +128,8 @@ def run_atrust_deploy(db, job, target, version):
         raise SafeError('缺少 aTrust 管理凭据')
     resuming = bool(job.progress.get('submission_started'))
     snapshot = atrust.approved(job, target, version, credential, allow_expired=resuming)
-    with atrust.ATrust(unseal(credential.encrypted)).session() as api:
+    secret, _ = atrust_auth.access(db, credential, job_grant=snapshot.get('_grant_id'))
+    with atrust.ATrust(secret).session() as api:
         current = api.snapshot(target.config)
         matches = current['current']['fingerprint'] == version.fingerprint
         if not matches:
@@ -444,8 +450,9 @@ def process_one(db):
 
 
 def schedule(db):
+    atrust_auth.cleanup(db)
     heartbeat = setting(db, 'worker')
-    set_setting(db, 'worker', {'heartbeat': now().isoformat(), 'version': os.getenv('APP_VERSION', '1.7.2')})
+    set_setting(db, 'worker', {'heartbeat': now().isoformat(), 'version': os.getenv('APP_VERSION', '1.8.0')})
     for target in db.scalars(select(Target).where(Target.enabled == True, exclusions.managed())):
         interval = int(target.config.get('check_interval_hours', 24)) if target.kind == 'yunxiao' else 1
         if not target.checked_at or now() - utc(target.checked_at) > timedelta(hours=interval):

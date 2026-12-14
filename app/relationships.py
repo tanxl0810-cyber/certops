@@ -10,7 +10,7 @@ from .catalog import TARGETS
 from .certificates import covers, validate_target_deploy, version_public
 from .security import SafeError, clean_error, seal, unseal
 from . import lifecycle
-from . import atrust
+from . import atrust, atrust_auth
 
 
 def fingerprint(value):
@@ -220,16 +220,21 @@ def preview(db, certificate, targets, version, purpose, subject):
         reason = deployment_reason(db, certificate, target, version, target.id in excluded)
         row = {'id': target.id, 'name': target.name, 'kind': target.kind, 'domain': target.domain,
                'destination': destination(target, credentials), 'reason': reason}
-        snapshot = None
+        snapshot, grant_id = None, None
         if target.kind == 'atrust' and eligible and version and not reason:
             try:
                 credential = credentials.get(target.credential_id)
                 if not credential or credential.kind != 'atrust':
                     raise SafeError('缺少 aTrust 管理凭据')
-                snapshot = atrust.read_snapshot(unseal(credential.encrypted), target.config)
+                if credential.summary.get('auth_mode') == 'captcha':
+                    row['authorize_credential'] = credential.id
+                secret, grant_id = atrust_auth.access(db, credential)
+                snapshot = atrust.read_snapshot(secret, target.config)
+                row.pop('authorize_credential', None)
                 atrust.require_scope(snapshot, version)
                 row['atrust'] = {k: v for k, v in snapshot.items() if k != 'state_digest'}
-                approvals[target.id] = atrust.approval(target, version, credential, snapshot,
+                approvals[target.id] = atrust.approval(target, version, credential,
+                    {**snapshot, '_grant_id': grant_id},
                     expires=int((now() + timedelta(minutes=10)).timestamp()))
             except SafeError as exc:
                 row['reason'] = clean_error(exc)
@@ -239,7 +244,7 @@ def preview(db, certificate, targets, version, purpose, subject):
             'excluded': target.id in excluded, 'auto_deploy': target.auto_deploy,
             'previous_version_id': target.previous_version_id if purpose == 'target_rollback' else None,
             'credential': credential_signature(db, target.credential_id),
-            'atrust_state': snapshot['state_digest'] if snapshot else None})
+            'atrust_grant': grant_id, 'atrust_state': snapshot['state_digest'] if snapshot else None})
     state = {'purpose': purpose, 'subject': subject, 'certificate_id': certificate.id,
         'certificate_name': certificate.name, 'certificate_domains': certificate.domains,
         'latest_version_id': certificate.latest_version_id,
