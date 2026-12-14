@@ -10,6 +10,7 @@ import json
 import re
 import secrets
 import ssl
+import time
 from collections import Counter
 from contextlib import contextmanager
 from http.cookies import CookieError, SimpleCookie
@@ -29,6 +30,7 @@ SUPPORTED_VERSION = 'aTrust2.5.16'
 BUILTIN = {'default', 'sm2sign', 'sm2enc'}
 PARAMS = {'clientType': 'SDPBrowserClient', 'platform': 'Linux', 'lang': 'zh-CN'}
 ENDPOINTS = {'/passport/v1/public/authConfig', '/passport/v1/auth/psw',
+             '/passport/v1/auth/authCheck', '/passport/v1/auth/accessCheck',
              '/passport/v1/user/logout', '/api/v1/admin/getConfig',
              '/api/v1/cert/queryAll', '/api/v1/cert/view',
              '/api/v1/cert/queryCertUsage', '/api/v1/cert/update',
@@ -165,8 +167,7 @@ class ATrust:
                 auth = self.request('GET', '/passport/v1/public/authConfig', params={'needTicket': 1})
                 result = self.password_login(auth)
                 logged_in = True
-                if result.get('nextService'):
-                    raise SafeError('aTrust 账号要求二次认证，已停止；请配置允许此集成的认证方式')
+                self.finish_login(result)
                 config = self.request('GET', '/api/v1/admin/getConfig')
                 client.headers['x-csrf-token'] = config.get('security', {}).get('csrfToken') or client.headers['x-csrf-token']
                 yield self
@@ -196,6 +197,33 @@ class ATrust:
         if answer is not None:
             payload['graphCheckCode'] = answer
         return self.request('POST', '/passport/v1/auth/psw', data=payload)
+
+    def finish_login(self, result):
+        # The device may require its own policy checks after the password step.
+        # Only the two fixed checks may run, at most once and in protocol order.
+        checked = set()
+        while True:
+            if not isinstance(result, dict):
+                raise SafeError('aTrust 登录结果格式异常，已停止')
+            if (result.get('env') or {}).get('need'):
+                raise SafeError('设备要求终端环境验证，请在 aTrust 管理端完成')
+            step = result.get('nextService')
+            if not step:
+                return
+            if not isinstance(step, str) or step in checked or 'auth/accessCheck' in checked:
+                raise SafeError('设备登录校验步骤重复或顺序异常，已停止')
+            checked.add(step)
+            if step == 'auth/authCheck':
+                result = self.request('GET', '/passport/v1/auth/authCheck')
+            elif step == 'auth/accessCheck':
+                result = self.request('POST', '/passport/v1/auth/accessCheck',
+                                      data={'rnd': int(time.time() * 1000)})
+            else:
+                labels = {'auth/token': '动态口令', 'auth/totp': '动态口令', 'auth/sms': '短信',
+                          'auth/testDevice': '设备检查', 'auth/modifyPwd': '修改密码',
+                          'auth/graphcode': '额外图形验证', 'auth/alert': '访问策略确认'}
+                label = labels.get(step, '其他认证')
+                raise SafeError(f'aTrust 要求{label}，请在管理端核对认证策略，本次授权已停止')
 
     def certificates(self):
         result = []

@@ -112,6 +112,22 @@ class HttpAdapterTests(unittest.TestCase):
             with self.assertRaises(SafeError):
                 atrust.identifier(value)
 
+    def test_device_authorization_checks_are_ordered_fixed_and_non_repeating(self):
+        from unittest.mock import call, ANY
+        api = atrust.ATrust(SECRET)
+        with patch.object(api, 'request', side_effect=[{'nextService': 'auth/accessCheck'}, {}]) as send:
+            api.finish_login({'nextService': 'auth/authCheck'})
+            self.assertEqual(send.call_args_list, [call('GET', '/passport/v1/auth/authCheck'),
+                call('POST', '/passport/v1/auth/accessCheck', data={'rnd': ANY})])
+        with patch.object(api, 'request', return_value={'nextService': 'auth/authCheck'}) as send:
+            with self.assertRaises(SafeError):
+                api.finish_login({'nextService': 'auth/authCheck'})
+            self.assertEqual(send.call_count, 1)
+        for step in ['auth/sms', 'auth/token', 'auth/unknown', 'https://other.example.test']:
+            with patch.object(api, 'request') as send, self.assertRaises(SafeError):
+                api.finish_login({'nextService': step})
+            send.assert_not_called()
+
     def test_update_packages_matching_private_key_and_public_certificate_in_encrypted_p12(self):
         pem, key = base.bundle()
         requests = []

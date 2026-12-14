@@ -122,8 +122,7 @@ def authorize(db, row, user, identity, answer):
         for name, value in atrust.session_cookies(state['cookies']).items():
             client.cookies.set(name, value, domain=client.base_url.host, path='/')
         result = api.password_login(state['auth'], proof)
-        if not isinstance(result, dict) or result.get('nextService'):
-            raise SafeError('设备要求进一步认证，本次授权已停止')
+        api.finish_login(result)
         config = api.request('GET', '/api/v1/admin/getConfig')
         token = config.get('security', {}).get('csrfToken')
         if not token or str(config.get('appversion', '')).split('\n', 1)[0] != atrust.SUPPORTED_VERSION:

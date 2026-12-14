@@ -452,7 +452,7 @@ def process_one(db):
 def schedule(db):
     atrust_auth.cleanup(db)
     heartbeat = setting(db, 'worker')
-    set_setting(db, 'worker', {'heartbeat': now().isoformat(), 'version': os.getenv('APP_VERSION', '1.8.1')})
+    set_setting(db, 'worker', {'heartbeat': now().isoformat(), 'version': os.getenv('APP_VERSION', '1.8.2')})
     for target in db.scalars(select(Target).where(Target.enabled == True, exclusions.managed())):
         interval = int(target.config.get('check_interval_hours', 24)) if target.kind == 'yunxiao' else 1
         if not target.checked_at or now() - utc(target.checked_at) > timedelta(hours=interval):

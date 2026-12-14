@@ -32,6 +32,7 @@ CertOps 通过固定 HTTP 适配器更新 aTrust 的 WEB 应用证书对象。�
 | --- | --- |
 | 设备版本及会话 CSRF | `GET /api/v1/admin/getConfig` |
 | 人工验证码 | GET /passport/v1/public/checkCode |
+| 设备要求的认证与访问策略校验 | GET /passport/v1/auth/authCheck 和 POST /passport/v1/auth/accessCheck，各最多一次 |
 | 密码登录参数 | `GET /passport/v1/public/authConfig` |
 | RSA 加密密码登录 | `POST /passport/v1/auth/psw` |
 | WEB 证书列表 | `GET /api/v1/cert/queryAll` |
