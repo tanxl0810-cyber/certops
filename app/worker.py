@@ -92,7 +92,7 @@ def run_probe(db, target):
             cert = db.get(Certificate, target.certificate_id) if target.certificate_id else None
             latest = db.get(Version, cert.latest_version_id) if cert and cert.latest_version_id else None
             observed = atrust_tls.inspect(target, latest.fingerprint if latest else None)
-            if not observed['ok'] and setting(db, 'notifications').get('enabled'):
+            if not observed['ok'] and not observed.get('probe_failed') and setting(db, 'notifications').get('enabled'):
                 issues = [(r['domain'], r.get('error')) for r in observed['endpoints'] if not r['ok']]
                 key = f'atrust-tls:{target.id}:{atrust.digest(issues)}:{(now()+timedelta(hours=8)).date()}'
                 add_alert(db, key, 'aTrust 业务入口 TLS 巡检异常',
@@ -270,7 +270,8 @@ def run_issue(db, job):
         instance = config.get('instance_id')
         if not instance:
             raise SafeError('请填写阿里云 V2.0 证书订阅实例 ID（cas_dv-cn-*）；系统不会自动购买订阅')
-        current = api.rpc('cas', 'GetInstanceDetail', InstanceId=instance)
+        from .renewal import preflight
+        current, order_domains = preflight(api, instance, certificate.domains)
         cloud_id = current.get('CertificateId')
         # Existing issued certificates can be imported without consuming another application.
         if cloud_id and not job.progress.get('baseline_fingerprint') and not job.progress.get('apply_intent'):
@@ -278,7 +279,7 @@ def run_issue(db, job):
             finish_issue(db, certificate, job, cert, key)
             return
         if not job.progress.get('apply_intent'):
-            params = {'InstanceId': instance, 'Domain': ','.join(certificate.domains),
+            params = {'InstanceId': instance, 'Domain': order_domains,
                       'ValidationMethod': 'DNS', 'GenerateCsrMethod': 'online',
                       'KeyAlgorithm': config.get('key_algorithm', 'RSA_2048')}
             if config.get('contact_ids'):
@@ -441,8 +442,8 @@ def process_one(db):
         job.state, job.error = 'failed', clean_error(exc)
         audit(db, 'worker', 'job_failed', job.id, kind=job.kind, reason=job.error)
         if setting(db, 'notifications').get('enabled'):
-            add_alert(db, f'job-failed:{job.id}:{job.attempts}', '证书任务执行失败',
-                      f'任务类型：{job.kind}\n任务 ID：{job.id}\n原因：{job.error}')
+            from .notifications import notify_failure
+            notify_failure(db, job)
         log.warning('job=%s kind=%s failed=%s', job.id, job.kind, job.error)
     job.lease_until, job.updated_at = None, now()
     db.commit()
@@ -452,7 +453,7 @@ def process_one(db):
 def schedule(db):
     atrust_auth.cleanup(db)
     heartbeat = setting(db, 'worker')
-    set_setting(db, 'worker', {'heartbeat': now().isoformat(), 'version': os.getenv('APP_VERSION', '1.8.2')})
+    set_setting(db, 'worker', {'heartbeat': now().isoformat(), 'version': os.getenv('APP_VERSION', '1.8.3')})
     for target in db.scalars(select(Target).where(Target.enabled == True, exclusions.managed())):
         interval = int(target.config.get('check_interval_hours', 24)) if target.kind == 'yunxiao' else 1
         if not target.checked_at or now() - utc(target.checked_at) > timedelta(hours=interval):

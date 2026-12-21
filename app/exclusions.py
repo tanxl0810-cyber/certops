@@ -29,7 +29,8 @@ def exclude(db, target, actor, reason='手动排除'):
     cancelled = 0
     for alert in db.scalars(select(Alert).where(Alert.state == 'pending')):
         parts = alert.dedupe_key.split(':')
-        if (alert.dedupe_key.startswith(('expiry:target:' + target.id + ':', 'recovery:' + target.id + ':'))
+        if (alert.dedupe_key.startswith(('expiry:target:' + target.id + ':', 'recovery:' + target.id + ':',
+                'failure:' + target.id + ':', 'atrust-tls:' + target.id + ':'))
                 or len(parts) >= 2 and parts[0] == 'job-failed' and parts[1] in job_ids):
             alert.state = 'cancelled'
             cancelled += 1

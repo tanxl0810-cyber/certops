@@ -292,7 +292,74 @@ class ApiTests(BaseTest):
         self.assertEqual(self.client.get('/api/session').status_code, 401)
 
 
+class RenewalInstanceDomainsTests(unittest.TestCase):
+    def detail(self, domain, status='normal'):
+        return {'Domain': domain, 'Status': status, 'WildcardDomainCount': domain.count('*'),
+                'FullDomainCount': len(domain.split(',')) - domain.count('*')}
+
+    def test_wildcard_with_apex_san(self):
+        from app.renewal import instance_domains
+        self.assertEqual(instance_domains(['example.com', '*.example.com'], self.detail('*.example.com')),
+                         '*.example.com')
+
+    def test_reject_mismatched_domain_type_extra_san_and_expiry(self):
+        from app.renewal import instance_domains
+        for domains, detail in [
+                (['*.example.com'], self.detail('*.example.org')),
+                (['example.com', 'other.com'], self.detail('example.com')),
+                (['*.example.com'], self.detail('example.com')),
+                (['example.com'], self.detail('example.com', 'expired')),
+                (['example.com'], {'CertificateId': 1}),
+                (['example.com'], {'WildcardDomainCount': 1}),
+                (['example.com'], {'Domain': 'example.com', 'InstanceEndTime': 1})]:
+            with self.subTest(domains=domains, detail=detail), self.assertRaises(SafeError):
+                instance_domains(domains, detail)
+
+    def test_multi_domain_order_and_unbound_wildcard(self):
+        from app.renewal import instance_domains
+        result = instance_domains(['B.example.com.', 'a.example.com'], self.detail('a.example.com,b.example.com'))
+        self.assertEqual(set(result.split(',')), {'a.example.com', 'b.example.com'})
+        self.assertEqual(instance_domains(['*.example.com', 'example.com'], {'WildcardDomainCount': 1}),
+                         '*.example.com')
+
+
 class WorkerTests(BaseTest):
+    def test_mismatch_rejected_before_any_mutation(self):
+        from app.main import CertificateInput, check_certificate_config
+        with Session() as db:
+            cred, c = self.fixture(db)
+            c.source = 'aliyun_v2'
+            c.issuer_config = {'instance_id': 'sub'}
+            job = enqueue(db, 'issue', certificate_id=c.id)
+            db.commit()
+            data = CertificateInput(name='test', source=c.source, domains=c.domains,
+                                    credential_id=cred.id, issuer_config=c.issuer_config, auto_renew=True)
+            with patch.object(Aliyun, 'rpc', return_value={'InstanceId':'sub','Domain':'*.other.test'}) as rpc:
+                with self.assertRaisesRegex(SafeError, '域名不匹配'):
+                    check_certificate_config(db, data)
+                with self.assertRaisesRegex(SafeError, '域名不匹配'):
+                    run_issue(db, job)
+                self.assertEqual([call.args[1] for call in rpc.call_args_list], ['GetInstanceDetail'] * 2)
+
+    def test_failure_alerts_per_cause_resource_day_and_recovery(self):
+        from app.notifications import notify_failure
+        with Session() as db:
+            t = Target(kind='monitor', name='test', domain='api.example.test', resource_key='test')
+            db.add(t); db.flush()
+            def fail(reason):
+                j = Job(kind='probe', target_id=t.id, error=reason, state='failed')
+                db.add(j); db.flush(); notify_failure(db, j); db.commit()
+            fail('timeout RequestId: a1')
+            fail('timeout RequestId: a2')
+            self.assertEqual(len(list(db.scalars(select(Alert)))), 1)
+            fail('DNS')
+            db.add(Job(kind='probe', target_id=t.id, state='succeeded'))
+            db.commit()
+            fail('timeout')
+            with patch('app.notifications.now', return_value=now()+timedelta(days=1)):
+                fail('timeout')
+            self.assertEqual(len(list(db.scalars(select(Alert)))), 4)
+
     def fixture(self, db):
         cred = Credential(name='cloud', kind='aliyun', encrypted=seal({'access_key_id':'test','access_key_secret':'test'}))
         db.add(cred); db.flush()

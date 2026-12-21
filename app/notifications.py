@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import hmac
+import re
 import os
 import time
 from datetime import datetime, timedelta
@@ -48,6 +49,26 @@ def add_alert(db, key, title, content):
     if db.scalar(select(Alert).where(Alert.dedupe_key == key)):
         return
     db.add(Alert(dedupe_key=key, title=title, content=content))
+
+
+def notify_failure(db, job):
+    from .db import Job, TargetExclusion
+    if job.target_id and db.get(TargetExclusion, job.target_id):
+        return
+    scope = job.target_id or job.certificate_id or job.args.get('credential_id') or job.id
+    resource = (db.get(Target, job.target_id) if job.target_id else
+                db.get(Certificate, job.certificate_id) if job.certificate_id else None)
+    name = resource.name if resource else '云资源发现'
+    # A verified success opens a new incident window, even on the same day.
+    last_success = db.scalar(select(Job.id).where(Job.kind == job.kind, Job.target_id == job.target_id,
+        Job.certificate_id == job.certificate_id, Job.state == 'succeeded',
+        Job.id != job.id).order_by(Job.updated_at.desc(), Job.id.desc()).limit(1))
+    reason = re.sub(r'(?i)\b(?:request|trace)[-_ ]?id\s*[:=]\s*[\w-]+', '', job.error)
+    signature = hashlib.sha256(' '.join(reason.split()).encode()).hexdigest()
+    day = now().astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
+    key = f'failure:{scope}:{job.kind}:{last_success or "initial"}:{signature}:{day}'
+    add_alert(db, key, '证书任务执行失败',
+              f'对象：{name}\n任务类型：{job.kind}\n任务 ID：{job.id}\n原因：{job.error}')
 
 
 def evaluate_expiry(db):

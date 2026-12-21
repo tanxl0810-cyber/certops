@@ -59,7 +59,7 @@ async def lifespan(app):
     yield
 
 
-app = FastAPI(title='域名证书控制台', version='1.8.2', docs_url=None, redoc_url=None,
+app = FastAPI(title='域名证书控制台', version='1.8.3', docs_url=None, redoc_url=None,
               openapi_url=None, lifespan=lifespan)
 Db = Annotated[object, Depends(get_db)]
 app.include_router(pipeline.router)
@@ -95,7 +95,7 @@ class LoginInput(Input):
 @app.get('/healthz')
 def health(db: Db):
     db.execute(text('SELECT 1'))
-    return {'status': 'ok', 'service': 'certops', 'version': '1.8.2'}
+    return {'status': 'ok', 'service': 'certops', 'version': '1.8.3'}
 
 
 @app.get('/api/auth/options')
@@ -469,7 +469,15 @@ class CertificateInput(Input):
     enabled: bool = True
 
 
-def check_certificate_config(db, data):
+def validate_subscription(db, data):
+    from .renewal import preflight
+    cred = lifecycle.require(db, Credential, data.credential_id)
+    if cred.kind != 'aliyun':
+        raise SafeError('请选择阿里云凭据')
+    preflight(Aliyun(unseal(cred.encrypted)), data.issuer_config.get('instance_id'), data.domains)
+
+
+def check_certificate_config(db, data, existing=None):
     lifecycle.lock(db)
     if data.credential_id:
         lifecycle.require(db, Credential, data.credential_id)
@@ -489,6 +497,13 @@ def check_certificate_config(db, data):
             raise SafeError('DNS 凭据不存在')
     if len(json.dumps(data.issuer_config)) > 8000:
         raise SafeError('申请配置超过大小限制')
+    if data.source == 'aliyun_v2' and (data.issuer_config.get('instance_id') or data.auto_renew):
+        # Keep it possible to turn off an already invalid renewal.
+        stopping = existing and (not data.auto_renew or not data.enabled) and (
+            existing.credential_id == data.credential_id and existing.source == data.source and
+            existing.domains == data.domains and existing.issuer_config == data.issuer_config)
+        if not stopping:
+            validate_subscription(db, data)
 
 
 @app.post('/api/certificates')
@@ -507,8 +522,8 @@ def create_certificate(data: CertificateInput, request: Request, db: Db):
 @app.patch('/api/certificates/{identity}')
 def update_certificate(identity: str, data: CertificateInput, request: Request, db: Db):
     user = admin(request, db)
-    check_certificate_config(db, data)
     row = get_or_404(db, Certificate, identity)
+    check_certificate_config(db, data, row)
     for key, value in data.model_dump().items():
         setattr(row, key, value)
     audit(db, user.username, 'certificate_updated', row.id)
@@ -550,6 +565,8 @@ def issue_certificate(identity: str, request: Request, db: Db):
     row = get_or_404(db, Certificate, identity)
     if row.source == 'upload':
         raise SafeError('请先配置阿里云证书申请来源')
+    if row.source == 'aliyun_v2':
+        validate_subscription(db, row)
     job = enqueue(db, 'issue', certificate_id=row.id)
     audit(db, user.username, 'issue_requested', row.id, job_id=job.id)
     db.commit()
