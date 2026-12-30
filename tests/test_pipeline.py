@@ -59,6 +59,41 @@ class PipelineTests(base.BaseTest):
                     pipeline.run_job(db, db.get(Job, self.job_id), db.get(Target, self.target_id))
             start.assert_called_once()
 
+    def test_encrypted_delivery_and_receipt(self):
+        from cryptography.fernet import Fernet
+        import time
+        with Session() as db:
+            target = db.get(Target, self.target_id)
+            job = db.get(Job, self.job_id)
+            ex = db.get(PipelineExecution, job.id)
+            target.config = {**target.config, 'push_only': True, 'pipeline_config_sha256': 'pinned'}
+            ex.snapshot = {**ex.snapshot, **target.config}
+            db.commit()
+            key = pipeline.push.host_key(db.get(PipelineRunner, self.target_id))
+            cipher = Fernet(key)
+            with patch.object(Yunxiao, 'configuration_hash', return_value='pinned'), patch.object(
+                    Yunxiao, 'start', return_value='31') as start, patch.object(Yunxiao, 'run', return_value={'status': 'RUNNING'}):
+                with self.assertRaises(pipeline.PipelineWait):
+                    pipeline.run_job(db, job, target)
+            env = start.call_args.args[1]
+            self.assertNotIn('PRIVATE KEY', str(env))
+            payload = json.loads(cipher.decrypt(env['CERTOPS_PACKET'].encode()))
+            self.assertIn('PRIVATE KEY', payload['bundle']['key_pem'])
+            self.assertEqual(self.machine_post('claim').status_code, 403)
+            msg = json.dumps(dict(job_id=job.id, attempt_id=ex.attempt_id, report=self.successful_report())).encode()
+            log = 'PUSH_RESULT=' + cipher.encrypt(msg).decode()
+            expired = 'PUSH_RESULT=' + cipher.encrypt_at_time(msg, int(time.time()) - 650).decode()
+            for invalid in (expired, log + '\n' + log, 'PUSH_RESULT=bad', ''):
+                with self.assertRaises(SafeError):
+                    pipeline.push.read_report(invalid, key, job.id, ex.attempt_id)
+            with self.assertRaises(SafeError):
+                pipeline.push.read_report(log, key, job.id, 'other')
+            with patch.object(Yunxiao, 'run', return_value={'status': 'SUCCESS'}), patch.object(
+                    pipeline.push, 'fetch_log', return_value=log):
+                pipeline.run_job(db, job, target)
+            self.assertEqual(target.observed['source'], 'pipeline_push')
+            self.assertEqual(target.deployed_version_id, self.version_id)
+
     def successful_report(self):
         return {'status': 'succeeded', 'certificate_pem': self.cert_pem, 'trusted': True,
                 'nginx_test_ok': True, 'nginx_reload_ok': True, 'health_ok': True}

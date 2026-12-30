@@ -59,7 +59,7 @@ async def lifespan(app):
     yield
 
 
-app = FastAPI(title='域名证书控制台', version='1.8.3', docs_url=None, redoc_url=None,
+app = FastAPI(title='域名证书控制台', version='1.8.4', docs_url=None, redoc_url=None,
               openapi_url=None, lifespan=lifespan)
 Db = Annotated[object, Depends(get_db)]
 app.include_router(pipeline.router)
@@ -95,7 +95,7 @@ class LoginInput(Input):
 @app.get('/healthz')
 def health(db: Db):
     db.execute(text('SELECT 1'))
-    return {'status': 'ok', 'service': 'certops', 'version': '1.8.3'}
+    return {'status': 'ok', 'service': 'certops', 'version': '1.8.4'}
 
 
 @app.get('/api/auth/options')
@@ -692,6 +692,10 @@ def save_target(db, data, row=None):
             raise SafeError('证书和私钥路径必须不同')
     if data.kind == 'yunxiao':
         Yunxiao.identifier(data.config['pipeline_id'])
+        if not isinstance(data.config.get('push_only', False), bool):
+            raise SafeError('云效加密下发设置无效')
+        if data.config.get('push_only') and not (row and row.config.get('push_only')):
+            data.config.pop('pipeline_config_sha256', None)
         if data.config['certificate_path'].rsplit('/', 1)[0] != data.config['private_key_path'].rsplit('/', 1)[0]:
             raise SafeError('流水线证书和私钥需要位于同一目录，以便成对切换')
         if not data.certificate_id or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,100}', data.config['machine_id']):

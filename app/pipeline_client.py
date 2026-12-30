@@ -253,6 +253,33 @@ class Client:
                 time.sleep(count + 1)
 
 
+class PushClient:
+    """Use only the encrypted job envelope and local TLS. No HTTP fallback."""
+    def __init__(self, config, job_id, attempt_id):
+        sys.path.insert(0, '/etc/certops/push-lib')
+        from cryptography.fernet import Fernet
+        self.cipher = Fernet(config['push_key'].encode())
+        envelope = os.environ.pop('CERTOPS_PACKET', '')
+        self.data = json.loads(self.cipher.decrypt(envelope.encode(), ttl=600))
+        self.ids = dict(job_id=str(uuid.UUID(job_id)), attempt_id=str(uuid.UUID(attempt_id)))
+        if (any(self.data[k] != v for k, v in self.ids.items())
+                or any(self.data[k] != config[k] for k in ('machine_id', 'pipeline_id', 'target_id', 'domain',
+                                                          'certificate_path', 'private_key_path'))
+                or self.data['operation'] not in ('probe', 'deploy')
+                or config.get('probe_address') not in ('127.0.0.1', '::1') or config.get('health_url')):
+            raise LocalFailure('LOCAL_CONFIG_INVALID')
+
+    def post(self, action, extra=None):
+        if action == 'claim':
+            return self.data
+        if action == 'bundle':
+            return self.data['bundle']
+        if action != 'report':
+            raise LocalFailure('LOCAL_CONFIG_INVALID')
+        payload = json.dumps(dict(self.ids, report=extra)).encode()
+        print('PUSH_RESULT=' + self.cipher.encrypt(payload).decode())
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', default='/etc/certops/pipeline.json')
@@ -278,7 +305,7 @@ def main():
         import fcntl
         with (store / 'deployment.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            client = Client(config, args.job_id, args.attempt_id)
+            client = (PushClient if config.get("push_key") else Client)(config, args.job_id, args.attempt_id)
             manifest = client.post('claim')
             if manifest.get('complete'):
                 print('CertOps: task already reported')
@@ -288,6 +315,12 @@ def main():
                 manifest['private_key_path'] != config['private_key_path']):
                 raise LocalFailure('LOCAL_CONFIG_INVALID')
             cache = store / 'jobs' / (str(uuid.UUID(args.job_id)) + '-' + str(uuid.UUID(args.attempt_id)) + '.json')
+            if isinstance(client, PushClient):
+                # Persist consumption before touching any live files, even if killed mid-task.
+                with cache.with_suffix('.used').open('x') as marker:
+                    marker.write('used')
+                    marker.flush()
+                    os.fsync(marker.fileno())
             if cache.is_file():
                 report = json.loads(cache.read_text())
                 if report['status'] == 'succeeded':
@@ -311,7 +344,7 @@ def main():
                               'rolled_back': getattr(error, 'rolled_back', False)}
                 durable_write(cache, json.dumps(report))
             client.post('report', report)
-            print('CertOps: ' + report['status'] + '; result acknowledged')
+            print('CertOps: ' + report['status'] + '; result emitted')
             return 0 if report['status'] == 'succeeded' else 1
     except Exception as error:
         code = error.code if isinstance(error, LocalFailure) else 'INTERNAL_ERROR'

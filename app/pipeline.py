@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
+from . import push
 from .certificates import covers, parse_bundle, validate_target_deploy, version_public
 from .db import (Certificate, Credential, Job, PipelineExecution, PipelineRunner, Target, TargetExclusion, Version,
                  get_db, now, utc)
@@ -88,6 +89,12 @@ def issue_runner_token(target_id: str, request: Request, db: Db):
     token = provision_runner(db, target)
     audit(db, user.username, 'pipeline_runner_token_rotated', target.id)
     db.commit()
+    if target.config.get('push_only'):
+        config = {k: target.config[k] for k in ('machine_id', 'pipeline_id', 'certificate_path', 'private_key_path')}
+        config.update(target_id=target.id, domain=target.domain, probe_address='127.0.0.1',
+                       probe_port=int(target.config.get('probe_port', 443)),
+                       push_key=push.host_key(db.get(PipelineRunner, target.id)).decode())
+        return {'target_id': target.id, 'config': config}
     return {'target_id': target.id, 'token': token, 'warning': '仅显示一次；旧凭据立即失效',
             'config': {'base_url': os.getenv('PUBLIC_URL', '').rstrip('/'), 'target_id': target.id,
                        'token': token, 'machine_id': target.config['machine_id'], 'pipeline_id': target.config['pipeline_id'],
@@ -100,7 +107,7 @@ def issue_runner_token(target_id: str, request: Request, db: Db):
 def machine_execution(db, job_id, request, data, allow_completed=False):
     job = db.get(Job, job_id)
     execution = db.scalar(select(PipelineExecution).where(PipelineExecution.job_id == job_id).with_for_update())
-    if not job or not execution:
+    if not job or not execution or execution.snapshot.get('push_only'):
         raise HTTPException(403, '部署任务或主机凭据无效')
     runner = db.get(PipelineRunner, execution.target_id)
     supplied = request.headers.get('authorization', '')
@@ -155,6 +162,10 @@ def pipeline_bundle(job_id: str, data: MachineInput, request: Request, db: Db):
 @router.post('/pipeline/jobs/{job_id}/report')
 def pipeline_report(job_id: str, data: ReportInput, request: Request, db: Db):
     job, execution, target, version = machine_execution(db, job_id, request, data, allow_completed=True)
+    return record_report(db, job, execution, target, version, data)
+
+
+def record_report(db, job, execution, target, version, data):
     digest = hashlib.sha256(json.dumps(data.model_dump(), sort_keys=True).encode()).hexdigest()
     if execution.report_hash:
         if execution.report_hash != digest:
@@ -178,7 +189,7 @@ def pipeline_report(job_id: str, data: ReportInput, request: Request, db: Db):
             (job.kind == 'deploy' and (observed['fingerprint'] != version.fingerprint or
                                       not data.nginx_test_ok or not data.nginx_reload_ok))):
             raise SafeError('主机回传未通过证书、域名、检查或重载验证')
-    observed.update(source='pipeline_local', machine_id=data.machine_id, trusted=data.trusted,
+    observed.update(source='pipeline_push' if execution.snapshot.get('push_only') else 'pipeline_local', machine_id=data.machine_id, trusted=data.trusted,
                     hostname_valid=bool(observed) and covers(observed.get('domains', []), target.domain),
                     ok=data.status == 'succeeded', observed_at=now().isoformat())
     execution.report = {'status': data.status, 'observed': observed, 'error_code': data.error_code,
@@ -235,14 +246,24 @@ def run_job(db, job, target):
         raise SafeError('请配置云效访问凭据')
     api = Yunxiao(unseal(credential.encrypted))
     pipeline_id = execution.snapshot['pipeline_id']
+    direct = execution.snapshot.get('push_only')
+    if direct:
+        if not execution.snapshot.get('pipeline_config_sha256'):
+            raise SafeError('请先核对流水线并配置加密下发密钥')
+        key = push.host_key(db.get(PipelineRunner, target.id))
     if not execution.dispatch_at:
         expected_hash = execution.snapshot.get('pipeline_config_sha256')
         if expected_hash and api.configuration_hash(pipeline_id) != expected_hash:
             raise SafeError('云效流程配置已变化，请核对脚本后重新配置主机接入')
-        execution.dispatch_at, execution.state = now(), 'dispatching'
-        db.commit()
         variables = {'CERTOPS_JOB_ID': job.id, 'CERTOPS_ATTEMPT_ID': execution.attempt_id,
                      'CERTOPS_MACHINE_ID': execution.snapshot['machine_id']}
+        if direct:
+            version = db.get(Version, job.version_id)
+            if job.kind == 'deploy':
+                validate_target_deploy(version, target)
+            variables['CERTOPS_PACKET'] = push.packet(key, job, execution, version)
+        execution.dispatch_at, execution.state = now(), 'dispatching'
+        db.commit()
         try:
             run_id = api.start(pipeline_id, variables)
         except SubmissionUnknown:
@@ -255,7 +276,7 @@ def run_job(db, job, target):
         db.refresh(execution)
         execution.pipeline_run_id = run_id
         job.progress = {**job.progress, 'submitted': True, 'pipeline_id': pipeline_id,
-                        'pipeline_run_id': run_id, 'verification_source': 'pipeline_local'}
+                        'pipeline_run_id': run_id, 'verification_source': 'pipeline_push' if direct else 'pipeline_local'}
         db.commit()
     if not execution.pipeline_run_id:
         execution.pipeline_run_id = api.find_run(pipeline_id, job.id, execution.attempt_id, utc(execution.dispatch_at)) or ''
@@ -269,6 +290,21 @@ def run_job(db, job, target):
     db.refresh(execution)
     execution.remote_status = status
     db.commit()
+    if direct and not execution.report_hash and status in ('SUCCESS', 'FAIL', 'FAILED'):
+        try:
+            log = push.fetch_log(api, pipeline_id, detail)
+            report = push.read_report(log, key, job.id, execution.attempt_id)
+        except SafeError as exc:
+            if not execution.finished_seen_at:
+                execution.finished_seen_at = now()
+                db.commit()
+            if status == 'SUCCESS' and now() - utc(execution.finished_seen_at) < timedelta(minutes=2):
+                raise PipelineWait(15, '等待云效主机加密回执') from None
+            raise SafeError('云效 ' + status + '，' + str(exc)) from None
+        execution.state = 'running'
+        data = ReportInput(attempt_id=execution.attempt_id, machine_id=execution.snapshot['machine_id'],
+                            pipeline_id=pipeline_id, **report)
+        record_report(db, job, execution, target, db.get(Version, job.version_id), data)
     if status in ('FAIL', 'FAILED', 'CANCELED', 'CANCELLED', 'STOPPED'):
         raise SafeError('云效流水线失败或已停止；主机回传：' + execution.report.get('error_code', '尚未收到'))
     if status != 'SUCCESS':
@@ -294,7 +330,7 @@ def run_job(db, job, target):
         target.previous_version_id = target.deployed_version_id
         target.deployed_version_id = version.id
     job.progress = {**job.progress, 'submitted': True, 'pipeline_id': pipeline_id,
-                    'pipeline_run_id': execution.pipeline_run_id, 'verification_source': 'pipeline_local',
+                    'pipeline_run_id': execution.pipeline_run_id, 'verification_source': 'pipeline_push' if direct else 'pipeline_local',
                     'fingerprint': observed.get('fingerprint'), 'nginx_reload': execution.report.get('nginx_reload_ok')}
     db.commit()
 

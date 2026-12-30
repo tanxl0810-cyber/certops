@@ -440,6 +440,11 @@ def process_one(db):
         db.rollback()
         job = db.get(Job, job.id)
         job.state, job.error = 'failed', clean_error(exc)
+        if job.kind == 'probe' and job.target_id:
+            failed_target = db.get(Target, job.target_id)
+            if failed_target and failed_target.kind == 'yunxiao' and failed_target.enabled:
+                failed_target.checked_at = now()
+                failed_target.observed = {**failed_target.observed, 'ok': False, 'probe_failed': True, 'error': job.error}
         audit(db, 'worker', 'job_failed', job.id, kind=job.kind, reason=job.error)
         if setting(db, 'notifications').get('enabled'):
             from .notifications import notify_failure
@@ -453,7 +458,7 @@ def process_one(db):
 def schedule(db):
     atrust_auth.cleanup(db)
     heartbeat = setting(db, 'worker')
-    set_setting(db, 'worker', {'heartbeat': now().isoformat(), 'version': os.getenv('APP_VERSION', '1.8.3')})
+    set_setting(db, 'worker', {'heartbeat': now().isoformat(), 'version': os.getenv('APP_VERSION', '1.8.4')})
     for target in db.scalars(select(Target).where(Target.enabled == True, exclusions.managed())):
         interval = int(target.config.get('check_interval_hours', 24)) if target.kind == 'yunxiao' else 1
         if not target.checked_at or now() - utc(target.checked_at) > timedelta(hours=interval):
